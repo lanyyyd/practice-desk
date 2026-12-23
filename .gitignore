@@ -1,0 +1,12 @@
+**/bin/
+**/obj/
+**/__pycache__/
+*.pyc
+*.onnx
+*.sqlite*
+.env*
+data/
+.venv/
+dist/
+.pytest_cache/
+.ruff_cache/
