@@ -52,6 +52,9 @@
    <StackPanel Margin="0,0,14,0"><TextBlock Text="白色背景不透明度"/><Slider x:Name="OpacitySlider" Margin="0,8" Maximum="100" ValueChanged="StyleChanged"/></StackPanel>
    <StackPanel><TextBlock Text="字号 · 12–36"/><Slider x:Name="Size" Margin="0,8" Minimum="12" Maximum="36" Value="19" ValueChanged="StyleChanged"/></StackPanel>
   </UniformGrid>
+  <CheckBox x:Name="AutoCopyShort" IsChecked="True" Margin="0,6,0,9"
+            Content="简答题自动复制答案正文到剪贴板"
+            ToolTip="新答案将替换剪贴板原有内容。其他题型不复制。"/>
   <Button Content="预览显示效果" Click="Preview"/>
  </StackPanel></Border>
  <Expander Header="手动粘贴题目" Expanded="Pause"><StackPanel Margin="3,10">

@@ -51,6 +51,14 @@ public partial class MainWindow : Window
                 if (ocr.Read(bitmap).Length < 3) return 2;
                 var q = Question.Parse("单选题\n中国的首都是哪里？\nA. 上海\nB. 广州\nC. 北京", 0);
                 if (new Result(q, ["北京"], "", "题库").Render(1) != "C 北京") return 3;
+                if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true")
+                {
+                    // Only on the disposable Windows runner, never on a user's --smoke run.
+                    var test = new Result(new Question("short", "简述光合作用。", []),
+                        ["吸收光能\r\n释放氧气"], "示例解析", "题库");
+                    if (AnswerCopy.TryCopy(test, true, WriteAnswer) != AnswerCopy.Outcome.Copied ||
+                        Clipboard.GetText(TextDataFormat.UnicodeText) != test.answers[0]) return 4;
+                }
                 var app = new Application(); var w = new MainWindow(); w.Close();
                 return 0;
             }
@@ -161,6 +169,9 @@ public partial class MainWindow : Window
     {
         try
         {
+            // A drag or scroll can activate the answer window. Suspend capture
+            // without hiding it until the user returns to the practice page.
+            if (popup.IsVisible && popup.IsActive) return;
             if (!Focused())
             {
                 if (active) { Invalidate(); active = false; }
@@ -238,8 +249,18 @@ public partial class MainWindow : Window
             current = r;
             if (!auto) { popup.Left = Left + 25; popup.Top = Top + 95; }
             Present();
+            if (!revision.Accept(seq)) return;
+            var copy = AnswerCopy.TryCopy(r, AutoCopyShort.IsChecked == true, WriteAnswer);
+            if (copy == AnswerCopy.Outcome.Copied)
+                Status.Text = "简答题答案已复制到剪贴板，可按 Ctrl+V 粘贴。";
+            else if (copy == AnswerCopy.Outcome.Unavailable)
+                Status.Text = "剪贴板不可用，答案仍在悬浮窗中。可稍后重新查询。";
         }
         catch (Exception ex) { if (revision.Accept(seq)) Fail(ex is OperationCanceledException ? "连接超时" : ex.Message); }
+    }
+    static void WriteAnswer(string text)
+    {
+        Clipboard.SetText(text, TextDataFormat.UnicodeText);
     }
     void Preview(object sender, RoutedEventArgs e)
     {

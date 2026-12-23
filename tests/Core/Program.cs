@@ -13,4 +13,28 @@ Check(new Result(one,["北京"],"","题库").Render(1)=="C 北京");
 try{Question.Parse("单选题\n新题目\nA.一\nC.三",0);throw new Exception("Missing option accepted");}catch(FormatException){}
 var revision=new Revision();
 for(int i=0;i<100;i++){long old=revision.Current;revision.Next();Check(!revision.Accept(old)&&revision.Accept(old+1));}
-Console.WriteLine("Client logic OK");
+const string body = "第一段，保留换行。\n第二段。";
+var shortReply = new Result(new Question("short", "简述原理。", []), [body], "额外解析", "题库");
+int writes = 0;
+string copied = "";
+void Store(string text) { writes++; copied = text; }
+foreach (var source in new[] { "AI", "题库", "合并" })
+{
+    int before = writes;
+    var reply = shortReply with { source = source };
+    Check(AnswerCopy.TryCopy(reply, true, Store) == AnswerCopy.Outcome.Copied);
+    for (int i = 0; i < 4; i++) Check(reply.Render(i).Contains(body));
+    Check(copied == body && writes == before + 1);
+}
+foreach (var kind in new[] { "single", "multi", "judge", "blank" })
+{
+    var reply = shortReply with { question = shortReply.question with { type = kind } };
+    Check(AnswerCopy.TryCopy(reply, true, Store) == AnswerCopy.Outcome.Skipped);
+}
+Check(AnswerCopy.TryCopy(shortReply, false, Store) == AnswerCopy.Outcome.Skipped);
+Check(AnswerCopy.TryCopy(shortReply with { answers = ["  "] }, true, Store) == AnswerCopy.Outcome.Skipped);
+Check(AnswerCopy.TryCopy(shortReply with { answers = [] }, true, Store) == AnswerCopy.Outcome.Skipped);
+Check(AnswerCopy.TryCopy(shortReply, true, _ => throw new System.Runtime.InteropServices.COMException()) ==
+      AnswerCopy.Outcome.Unavailable);
+Check(writes == 3);
+Console.WriteLine("Client logic and short-answer copying OK");
