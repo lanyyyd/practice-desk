@@ -36,6 +36,7 @@ jobs:
       - run: python tools/model.py
       - run: dotnet run --project tests/Core -c Release
       - run: dotnet publish client -c Release -r win-x64 --self-contained -o dist/PracticeDesk
+      - run: python tools/licenses.py
       - name: Smoke test and package
         shell: pwsh
         run: |
