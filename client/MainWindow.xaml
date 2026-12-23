@@ -1,0 +1,64 @@
+<Window x:Class="Desk.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="练习桌  ·  Practice Desk" Background="#F3F6F8" Foreground="#18364A" Width="504" Height="720" MinWidth="420" MinHeight="440" FontFamily="Microsoft YaHei UI" FontSize="14" WindowStartupLocation="CenterScreen">
+<Window.Resources>
+ <Style TargetType="Button">
+  <Setter Property="Padding" Value="13,9"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Margin" Value="0,5,7,5"/>
+  <Setter Property="Background" Value="#E6F0F1"/><Setter Property="Foreground" Value="#10595C"/>
+  <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+   <Border CornerRadius="7" Padding="{TemplateBinding Padding}" Background="{TemplateBinding Background}" x:Name="tile">
+    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+   </Border>
+   <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="tile" Property="Opacity" Value=".78"/></Trigger><Trigger Property="IsEnabled" Value="False"><Setter TargetName="tile" Property="Opacity" Value=".5"/></Trigger></ControlTemplate.Triggers>
+  </ControlTemplate></Setter.Value></Setter>
+ </Style>
+ <Style TargetType="ComboBox"><Setter Property="Padding" Value="8"/><Setter Property="Margin" Value="0,5,6,10"/></Style>
+ <Style TargetType="TextBox"><Setter Property="Padding" Value="9"/><Setter Property="Margin" Value="0,5,0,14"/><Setter Property="BorderBrush" Value="#B9CAD6"/></Style>
+ <Style TargetType="TextBlock"><Setter Property="TextWrapping" Value="Wrap"/></Style>
+ <Style x:Key="card" TargetType="Border"><Setter Property="Background" Value="White"/><Setter Property="Padding" Value="20"/><Setter Property="Margin" Value="0,0,0,12"/><Setter Property="CornerRadius" Value="13"/></Style>
+</Window.Resources>
+<DockPanel Margin="22">
+ <DockPanel DockPanel.Dock="Top" Margin="0,0,0,14">
+  <Button x:Name="Exit" DockPanel.Dock="Right" Click="SignOut" Visibility="Collapsed" Content="退出登录"/>
+  <StackPanel><TextBlock Text="练习桌" FontSize="25" FontWeight="Bold"/><TextBlock Text="PRACTICE DESK     /     共享题库" Foreground="#08766F" FontSize="12"/></StackPanel>
+ </DockPanel>
+ <Border DockPanel.Dock="Bottom" Background="#DDEFEA" CornerRadius="8" Padding="12" Margin="0,9,0,0"><TextBlock x:Name="Status" Text="请使用管理员分配的账号登录。" Foreground="#13554F"/></Border>
+ <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+ <StackPanel>
+ <Border Style="{StaticResource card}" x:Name="LoginPanel">
+  <StackPanel><TextBlock Text="连接练习服务器" FontSize="19" FontWeight="Bold" Margin="0,0,0,18"/>
+   <TextBlock Text="服务器地址"/><TextBox x:Name="Address" Text="http://127.0.0.1:8765"/>
+   <TextBlock Text="账号"/><TextBox x:Name="Username"/>
+   <TextBlock Text="密码"/><PasswordBox Padding="9" Margin="0,5,0,14" x:Name="Password"/>
+   <Button x:Name="Login" Content="登录" Click="SignIn" Background="#08766F" Foreground="White"/>
+   <TextBlock Margin="0,18,0,0" Foreground="#627885" Text="仅用于允许 AI 辅助的练习。题目按科目共享，本机不保存历史题库。远程连接请使用 HTTPS。"/>
+  </StackPanel></Border>
+ <StackPanel x:Name="Session" Visibility="Collapsed">
+ <Border Style="{StaticResource card}"><StackPanel>
+  <TextBlock Text="科目题库"/><ComboBox x:Name="Bank" DisplayMemberPath="name" SelectionChanged="Changed"/>
+  <UniformGrid Columns="2">
+   <StackPanel><TextBlock Text="识别方式"/><ComboBox x:Name="Mode" SelectedIndex="0" SelectionChanged="Changed"><ComboBoxItem>自动 · 文本优先</ComboBoxItem><ComboBoxItem>本地 OCR</ComboBoxItem><ComboBoxItem>AI 直接识图</ComboBoxItem></ComboBox></StackPanel>
+   <StackPanel><TextBlock Text="题型"/><ComboBox x:Name="Kind" SelectedIndex="0" SelectionChanged="Changed"><ComboBoxItem>自动判断</ComboBoxItem><ComboBoxItem>单选题</ComboBoxItem><ComboBoxItem>多选题</ComboBoxItem><ComboBoxItem>判断题</ComboBoxItem><ComboBoxItem>填空题</ComboBoxItem><ComboBoxItem>简答题</ComboBoxItem></ComboBox></StackPanel>
+  </UniformGrid>
+  <WrapPanel><Button Content="框选并开始" Click="SelectArea" Background="#08766F" Foreground="White"/><Button Content="暂停" Click="Pause"/><Button Content="重新识别" Click="Retry"/><Button Content="模拟页" Click="Demo"/></WrapPanel>
+  <TextBlock Margin="0,7,0,0" FontSize="12" Foreground="#607688" Text="只框题型、题干和选项。让练习页保持在前台，避免答题区域被遮挡。切换窗口后会暂停读取。"/>
+ </StackPanel></Border>
+ <Border Style="{StaticResource card}"><StackPanel>
+  <TextBlock Text="答案窗口" FontWeight="Bold" FontSize="16" Margin="0,0,0,7"/>
+  <UniformGrid Columns="2">
+   <ComboBox x:Name="View" SelectedIndex="1" SelectionChanged="StyleChanged"><ComboBoxItem>精简</ComboBoxItem><ComboBoxItem>标准</ComboBoxItem><ComboBoxItem>详细</ComboBoxItem><ComboBoxItem>带题目</ComboBoxItem></ComboBox>
+   <ComboBox x:Name="Ink" SelectedIndex="0" SelectionChanged="StyleChanged"><ComboBoxItem>深色文字</ComboBoxItem><ComboBoxItem>白色文字</ComboBoxItem><ComboBoxItem>蓝色文字</ComboBoxItem></ComboBox>
+  </UniformGrid>
+  <UniformGrid Columns="2">
+   <StackPanel Margin="0,0,14,0"><TextBlock Text="白色背景不透明度"/><Slider x:Name="OpacitySlider" Margin="0,8" Maximum="100" ValueChanged="StyleChanged"/></StackPanel>
+   <StackPanel><TextBlock Text="字号 · 12–36"/><Slider x:Name="Size" Margin="0,8" Minimum="12" Maximum="36" Value="19" ValueChanged="StyleChanged"/></StackPanel>
+  </UniformGrid>
+  <Button Content="预览显示效果" Click="Preview"/>
+ </StackPanel></Border>
+ <Expander Header="手动粘贴题目" Expanded="Pause"><StackPanel Margin="3,10">
+  <TextBlock Text="每个选项单独一行，使用 A. 北京 这样的格式。"/>
+  <TextBox x:Name="Manual" AcceptsReturn="True" MinHeight="110" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"/>
+  <Button Content="查询" Click="Submit"/>
+ </StackPanel></Expander>
+ </StackPanel>
+ </StackPanel></ScrollViewer>
+</DockPanel></Window>

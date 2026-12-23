@@ -1,0 +1,368 @@
+const $ = (id) => document.getElementById(id),
+  esc = (s) =>
+    String(s ?? "").replace(/[&<>"']/g, (c) => "&#" + c.charCodeAt(0) + ";");
+let token = "",
+  state = {},
+  page = "",
+  admin = false,
+  serial = 0;
+const say = (t) => ($("notice").textContent = t);
+async function api(path, body) {
+  const r = await fetch("/api/" + path, {
+    method: body ? "POST" : "GET",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: "Bearer " + token,
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await r.json();
+  if (!r.ok) {
+    if (r.status === 401 && token) reset();
+    throw Error(data.detail || "请求失败");
+  }
+  return data;
+}
+function reset() {
+  serial++;
+  token = "";
+  state = {};
+  $("page").innerHTML = $("nav").innerHTML = "";
+  $("logout").hidden = $("page").hidden = true;
+  $("login").hidden = false;
+  $("pass").value = "";
+  say("");
+}
+function run(fn) {
+  return async (e) => {
+    e?.preventDefault();
+    say("");
+    try {
+      await fn(e);
+    } catch (x) {
+      say(x.message);
+    }
+  };
+}
+$("logout").onclick = run(async () => {
+  try {
+    await api("logout", {});
+  } finally {
+    reset();
+  }
+});
+$("sign").onsubmit = run(async () => {
+  const d = await api("login", {
+    name: $("uname").value.trim(),
+    password: $("pass").value,
+  });
+  token = d.token;
+  admin = d.admin;
+  $("pass").value = "";
+  $("login").hidden = true;
+  $("page").hidden = $("logout").hidden = false;
+  const menu = admin ? ["概览", "账号", "题库", "模型", "练习"] : ["练习"];
+  $("nav").innerHTML = menu.map((t) => "<button>" + t + "</button>").join("");
+  for (const el of $("nav").children)
+    el.onclick = run(() => load(el.textContent));
+  await load(menu[0]);
+});
+function table(headers, lines) {
+  return (
+    '<div class="scroll"><table><tr>' +
+    headers.map((x) => "<th>" + x + "</th>").join("") +
+    "</tr>" +
+    lines
+      .map(
+        (line) =>
+          "<tr>" + line.map((t) => "<td>" + t + "</td>").join("") + "</tr>",
+      )
+      .join("") +
+    "</table></div>"
+  );
+}
+const opts = (list) =>
+  list
+    .map((b) => '<option value="' + b.id + '">' + esc(b.name) + "</option>")
+    .join("");
+const check = (id, text, v) =>
+  '<label><input type="checkbox" id="' +
+  id +
+  '" ' +
+  (v ? "checked" : "") +
+  "> " +
+  text +
+  "</label>";
+async function load(name) {
+  let s = ++serial;
+  page = name;
+  for (const el of $("nav").children)
+    el.classList.toggle("active", el.textContent === name);
+  const d = admin ? await api("admin") : { banks: await api("banks") };
+  if (s !== serial) return;
+  state = d;
+  $("page").innerHTML = "<h1>" + name + '</h1><div id="body"></div>';
+  ({ 概览: overview, 账号: users, 题库: banks, 模型: config, 练习: practice })[
+    name
+  ]();
+}
+function overview() {
+  let stats = Object.fromEntries(state.stats.map((x) => [x.action, x.n])),
+    total = (stats["题库"] || 0) + (stats["合并"] || 0) + (stats.AI || 0);
+  let statsCards = {
+    成功查询: total,
+    题库命中率: total
+      ? Math.round((100 * (stats["题库"] || 0)) / total) + "%"
+      : "—",
+    识图请求: stats["识图"],
+    "AI 解题": stats["解题"],
+    合并请求: stats["合并"],
+    失败请求: stats["失败"],
+  };
+  $("body").innerHTML =
+    "<p>过去 24 小时 · " +
+    (state.configured ? "已配置模型" : "尚未配置模型，可先试用示例题库") +
+    '</p><div class="grid">' +
+    Object.entries(statsCards)
+      .map(
+        ([k, v]) =>
+          '<div class="panel"><small>' +
+          k +
+          "</small><b>" +
+          (v || 0) +
+          "</b></div>",
+      )
+      .join("") +
+    '</div><article><div class="row"><h2>近期活动</h2><button id="refresh">刷新</button></div>' +
+    table(
+      ["时间", "账号", "科目", "操作", "耗时"],
+      state.events.map((x) => [
+        new Date(x.ts * 1000).toLocaleString(),
+        esc(x.name),
+        esc(state.banks.find((b) => b.id === x.bank)?.name || "—"),
+        esc(x.action),
+        x.ms ? x.ms + " ms" : "—",
+      ]),
+    ) +
+    "</article>";
+  $("refresh").onclick = run(() => load(page));
+}
+function users() {
+  $("body").innerHTML =
+    '<div class="split"><article><h2 id="heading">注册账号</h2><form id="edit"><label>账号<input id="name" required></label><label>密码<input id="pwd" type="password" minlength="10" placeholder="至少 10 位，编辑时留空可保留原密码" autocomplete="new-password"></label>允许访问的科目<div class="row">' +
+    state.banks.map((b) => check("b" + b.id, esc(b.name), false)).join("") +
+    "</div>" +
+    check("enable", "允许登录", true) +
+    '<div class="row"><button class="primary">保存</button><button type="button" id="cancel">重置表单</button></div></form></article><div class="panel"><h2>成员 · ' +
+    state.users.length +
+    "</h2>" +
+    table(
+      ["账号", "状态", ""],
+      state.users.map((u, i) => [
+        esc(u.name),
+        u.enabled ? "正常" : "停用",
+        '<button id="u' + i + '">编辑</button>',
+      ]),
+    ) +
+    "</div></div>";
+  state.users.forEach(
+    (u, i) =>
+      ($("u" + i).onclick = () => {
+        $("heading").textContent = "编辑账号";
+        $("name").value = u.name;
+        $("name").disabled = true;
+        $("pwd").value = "";
+        $("enable").checked = u.enabled;
+        state.banks.forEach(
+          (b) => ($("b" + b.id).checked = JSON.parse(u.banks).includes(b.id)),
+        );
+      }),
+  );
+  $("cancel").onclick = users;
+  $("edit").onsubmit = run(async () => {
+    await api("users", {
+      name: $("name").value,
+      new: !$("name").disabled,
+      password: $("pwd").value,
+      enabled: $("enable").checked,
+      banks: state.banks.filter((b) => $("b" + b.id).checked).map((b) => b.id),
+    });
+    await load(page);
+    say("账号已保存");
+  });
+}
+function banks() {
+  $("body").innerHTML =
+    '<article><form class="row" id="add"><input id="new" placeholder="输入科目名称" required><button class="primary">新建题库</button></form>' +
+    state.banks
+      .map(
+        (b) =>
+          '<div class="row"><input id="n' +
+          b.id +
+          '" value="' +
+          esc(b.name) +
+          '"><span>' +
+          b.n +
+          " 道</span>" +
+          check("e" + b.id, "启用", b.enabled) +
+          '<button id="s' +
+          b.id +
+          '">保存</button></div>',
+      )
+      .join("") +
+    '</article><article><h2>题目检索</h2><form id="find" class="row"><select id="bank">' +
+    opts(state.banks) +
+    '</select><input id="search" placeholder="题干或选项"><button>查询</button></form><div id="list"></div><div class="row"><button id="back">上一页</button><button id="more">下一页</button></div></article>';
+  $("add").onsubmit = run(async () => {
+    await api("bank", { name: $("new").value });
+    await load(page);
+  });
+  state.banks.forEach(
+    (b) =>
+      ($("s" + b.id).onclick = run(async () => {
+        await api("bank", {
+          id: b.id,
+          name: $("n" + b.id).value,
+          enabled: $("e" + b.id).checked,
+        });
+        await load(page);
+        say("已保存");
+      })),
+  );
+  let skip = 0,
+    rev = 0;
+  async function find() {
+    const r = ++rev,
+      seq = serial,
+      items = await api(
+        "questions?bank=" +
+          $("bank").value +
+          "&skip=" +
+          skip +
+          "&search=" +
+          encodeURIComponent($("search").value),
+      );
+    if (r !== rev || seq !== serial) return;
+    $("list").innerHTML = table(
+      ["题目与选项", "答案", ""],
+      items.map((x) => {
+        const q = JSON.parse(x.question);
+        return [
+          esc(q.stem) + "<br><small>" + esc(q.options.join(" / ")) + "</small>",
+          esc(JSON.parse(x.result).answers.join("、")),
+          '<button id="r' + x.id + '">下架</button>',
+        ];
+      }),
+    );
+    $("back").disabled = !skip;
+    $("more").disabled = items.length < 50;
+    items.forEach(
+      (x) =>
+        ($("r" + x.id).onclick = run(async () => {
+          if (confirm("确认从题库移除此题？")) {
+            await api("remove/" + x.id, {});
+            await load(page);
+          }
+        })),
+    );
+  }
+  $("back").onclick = run(() => {
+    skip -= 50;
+    return find();
+  });
+  $("more").onclick = run(() => {
+    skip += 50;
+    return find();
+  });
+  $("bank").onchange = $("find").onsubmit = run(() => {
+    skip = 0;
+    return find();
+  });
+  run(find)();
+}
+function config() {
+  let c = state.settings;
+  $("body").innerHTML =
+    '<article><h2>OpenAI 兼容接口</h2><p>Base URL 需包含版本路径，例如 https://api.openai.com/v1。模型配置仅保存在服务端。</p><form id="cfg">' +
+    Object.entries({
+      base: "Base URL",
+      model: "模型名",
+      key: state.configured ? "API Key · 留空保留原密钥" : "API Key",
+      timeout: "超时秒数（5–90）",
+      parallel: "并发上限（1–8）",
+    })
+      .map(
+        ([id, label]) =>
+          "<label>" +
+          label +
+          '<input id="' +
+          id +
+          '" type="' +
+          (id === "key" ? "password" : "text") +
+          '" value="' +
+          esc(c[id]) +
+          '" autocomplete="off"></label>',
+      )
+      .join("") +
+    '<div class="row">' +
+    check("vision", "允许上传题区图片", c.vision) +
+    check("json_mode", "使用 JSON Object 模式", c.json_mode) +
+    '</div><label>识图指令<textarea id="extract">' +
+    esc(c.extract) +
+    '</textarea></label><label>解题指令<textarea id="solve">' +
+    esc(c.solve) +
+    '</textarea></label><div class="row"><button class="primary">保存配置</button><button type="button" id="text">测试文字</button><button type="button" id="image">测试识图</button></div><small>测试使用已保存的配置，会调用真实模型。</small></form></article>';
+  $("cfg").onsubmit = run(async () => {
+    let d = {};
+    for (const k of [...Object.keys(c), "key"])
+      d[k] = typeof c[k] === "boolean" ? $(k).checked : $(k).value;
+    await api("config", d);
+    await load(page);
+    say("模型配置已保存");
+  });
+  for (const k of ["text", "image"])
+    $(k).onclick = run(async () =>
+      say(
+        (await api("test/" + (k === "image" ? "vision" : "text"), {})).message,
+      ),
+    );
+}
+function practice() {
+  $("body").innerHTML =
+    '<p><a href="/static/demo.html" target="_blank">打开模拟练习页 ↗</a></p><article><form id="try"><div class="row"><select id="bank">' +
+    opts(state.banks.filter((b) => b.enabled !== 0)) +
+    '</select><select id="kind"><option value="single">单选题</option><option value="multi">多选题</option><option value="judge">判断题</option><option value="blank">填空题</option><option value="short">简答题</option></select></div><label>题干<input id="stem" required value="中国的首都是哪里？"></label><label id="choices">选项，每行一个<textarea id="options">上海\n广州\n北京\n深圳</textarea></label><button class="primary">查询答案</button></form><div id="answer" class="answer"></div></article>';
+  $("kind").onchange = () => {
+    $("choices").hidden = !["single", "multi"].includes($("kind").value);
+  };
+  $("try").oninput = () => {
+    serial++;
+    $("answer").textContent = "";
+  };
+  $("try").onsubmit = run(async () => {
+    let seq = ++serial,
+      options = $("choices").hidden
+        ? []
+        : $("options").value.trim().split("\n");
+    $("answer").textContent = "";
+    let d = await api("resolve", {
+      bank: +$("bank").value,
+      question: { type: $("kind").value, stem: $("stem").value, options },
+    });
+    if (seq !== serial) return;
+    $("answer").textContent =
+      "\n" +
+      d.answers
+        .map(
+          (v) =>
+            (options.length
+              ? String.fromCharCode(65 + d.question.options.indexOf(v)) + " "
+              : "") + v,
+        )
+        .join("、") +
+      "\n" +
+      d.explanation +
+      " · " +
+      d.source;
+  });
+}

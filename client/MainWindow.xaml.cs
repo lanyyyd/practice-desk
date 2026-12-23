@@ -1,0 +1,276 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net.Http;
+using System.Net.Http.Json;
+using System.Text.Json;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Threading;
+using Forms = System.Windows.Forms;
+using Drawing = System.Drawing;
+using System.Security.Cryptography;
+using System.Threading;
+using ScreenApi = Desk.Capture;
+namespace Desk;
+
+public partial class MainWindow : Window
+{
+    readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(400) };
+    readonly TextBlock label = new() { TextWrapping = TextWrapping.Wrap, MaxWidth = 460, Padding = new Thickness(10), FontWeight = FontWeights.Medium };
+    readonly Window popup = new() { Title = "练习答案", AllowsTransparency = true, WindowStyle = WindowStyle.None, Topmost = true, ShowActivated = false, ResizeMode = ResizeMode.NoResize, ShowInTaskbar = false, SizeToContent = SizeToContent.WidthAndHeight, MaxHeight = 350, Background = Brushes.Transparent };
+    readonly Lazy<LocalOcr> ocr = new(() => new LocalOcr());
+    HttpClient http = new(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(195) };
+    Result? current;
+    Drawing.Rectangle area;
+    ScreenApi.Bounds bounds;
+    IntPtr target;
+    string title = "", previous = "", sent = "", lastQuestion = "";
+    bool ready, reading, active, finishing;
+    readonly Revision revision = new();
+    CancellationTokenSource cancel = new();
+    [STAThread]
+    public static int Main(string[] args)
+    {
+        if (args.Contains("--smoke"))
+        {
+            try
+            {
+                using var ocr = new LocalOcr();
+                using var bitmap = new Drawing.Bitmap(420, 70);
+                using (var g = Drawing.Graphics.FromImage(bitmap))
+                {
+                    g.Clear(Drawing.Color.White);
+                    using var font = new Drawing.Font("Arial", 26);
+                    g.DrawString("Practice Desk", font, Drawing.Brushes.Black, 6, 5);
+                }
+                if (ocr.Read(bitmap).Length < 3) return 2;
+                var q = Question.Parse("单选题\n中国的首都是哪里？\nA. 上海\nB. 广州\nC. 北京", 0);
+                if (new Result(q, ["北京"], "", "题库").Render(1) != "C 北京") return 3;
+                var app = new Application(); var w = new MainWindow(); w.Close();
+                return 0;
+            }
+            catch (Exception e) { Console.Error.WriteLine(e); return 1; }
+        }
+        return new Application().Run(new MainWindow());
+    }
+    public MainWindow()
+    {
+        InitializeComponent();
+        popup.Content = new ScrollViewer { Content = label, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = 340 };
+        popup.MouseLeftButtonDown += (_, e) => { if (e.LeftButton == MouseButtonState.Pressed) popup.DragMove(); };
+        popup.Closing += (_, e) => { if (!finishing) { e.Cancel = true; popup.Hide(); } };
+        Closed += (_, _) => { finishing = true; Stop(); popup.Close(); http.Dispose(); };
+        timer.Tick += Tick;
+        Manual.TextChanged += (_, _) => Invalidate();
+        ready = true;
+        var file = Path.Combine(AppContext.BaseDirectory, "server.txt");
+        if (File.Exists(file)) Address.Text = File.ReadAllText(file).Trim();
+    }
+    static async Task<T> Request<T>(HttpClient client, string path, object? body = null, CancellationToken token = default)
+    {
+        using var r = body == null ? await client.GetAsync(path, token) : await client.PostAsJsonAsync(path, body, token);
+        var json = await r.Content.ReadAsStringAsync(token);
+        if (!r.IsSuccessStatusCode)
+        {
+            if (json.StartsWith("{") && JsonDocument.Parse(json).RootElement.TryGetProperty("detail", out var d)) throw new Exception(d.ToString());
+            throw new Exception("服务器返回 " + (int)r.StatusCode);
+        }
+        return JsonSerializer.Deserialize<T>(json) ?? throw new Exception("服务器未返回数据");
+    }
+    async void SignIn(object sender, RoutedEventArgs e)
+    {
+        Login.IsEnabled = false;
+        try
+        {
+            var root = new Uri(Address.Text.Trim().TrimEnd('/') + "/");
+            if (root.Scheme != "https" && !(root.Scheme == "http" && root.IsLoopback)) throw new Exception("远程地址必须使用 HTTPS");
+            http.Dispose(); http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { BaseAddress = root, Timeout = TimeSpan.FromSeconds(195) };
+            Status.Text = "连接服务器…";
+            var d = await Request<JsonElement>(http, "api/login", new { name = Username.Text.Trim(), password = Password.Password });
+            Password.Clear(); http.DefaultRequestHeaders.Authorization = new("Bearer", d.GetProperty("token").GetString());
+            var banks = await Request<BankItem[]>(http, "api/banks");
+            Bank.ItemsSource = banks; Bank.SelectedIndex = banks.Length > 0 ? 0 : -1;
+            Session.Visibility = Exit.Visibility = Visibility.Visible; LoginPanel.Visibility = Visibility.Collapsed;
+            Status.Text = banks.Length > 0 ? "选择练习网页，再框选题区。" : "尚未分配题库，请联系管理员。";
+        }
+        catch (Exception ex) { Status.Text = ex.Message; }
+        finally { Login.IsEnabled = true; }
+    }
+    async void SignOut(object sender, RoutedEventArgs e)
+    {
+        Stop(); target = IntPtr.Zero; Manual.Clear();
+        var old = http; Session.Visibility = Exit.Visibility = Visibility.Collapsed; LoginPanel.Visibility = Visibility.Visible;
+        Status.Text = "已退出。"; try { await old.PostAsJsonAsync("api/logout", new { }); } catch { } finally { old.Dispose(); }
+    }
+    void Demo(object sender, RoutedEventArgs e)
+    {
+        try { Process.Start(new ProcessStartInfo(new Uri(http.BaseAddress!, "static/demo.html").ToString()) { UseShellExecute = true }); }
+        catch (Exception ex) { Status.Text = ex.Message; }
+    }
+    void Invalidate()
+    {
+        revision.Next(); cancel.Cancel(); cancel.Dispose(); cancel = new();
+        previous = sent = lastQuestion = ""; current = null; popup.Hide();
+    }
+    void Stop() { timer.Stop(); active = false; Invalidate(); }
+    void Changed(object sender, SelectionChangedEventArgs e) { if (!ready) return; Stop(); target = IntPtr.Zero; Status.Text = "设置已更改，请重新框选。"; }
+    void Pause(object sender, RoutedEventArgs e) { Stop(); Status.Text = "已暂停。"; }
+    void Retry(object sender, RoutedEventArgs e)
+    {
+        Stop(); if (target == IntPtr.Zero) { Status.Text = "请先框选题区。"; return; }
+        timer.Start(); Status.Text = "请切回绑定的网页。"; WindowState = WindowState.Minimized;
+    }
+    async void SelectArea(object sender, RoutedEventArgs e)
+    {
+        Stop(); target = IntPtr.Zero;
+        if (Bank.SelectedItem == null) { Status.Text = "请先选择题库"; return; }
+        if (Mode.SelectedIndex == 2 && MessageBox.Show("AI 识图将把框选区发送至服务器及模型服务商。请确保没有个人信息，并确认当前练习允许使用 AI。", "图片传输", MessageBoxButton.OKCancel) != MessageBoxResult.OK) return;
+        WindowState = WindowState.Minimized;
+        await Task.Delay(420);
+        using var picker = new Selector();
+        if (picker.ShowDialog() != Forms.DialogResult.OK) { WindowState = WindowState.Normal; return; }
+        area = picker.Selected;
+        await Task.Delay(260);
+        target = ScreenApi.At(area.Left + area.Width / 2, area.Top + area.Height / 2);
+        title = ScreenApi.Title(target); bounds = ScreenApi.Position(target);
+        if (target == IntPtr.Zero || title.Length == 0 || !ScreenApi.Clear(area, target))
+        {
+            target = IntPtr.Zero; Fail("请选择同一练习窗口内的完整区域。"); return;
+        }
+        MoveOutput();
+        timer.Start(); Status.Text = "正在监测题区";
+    }
+    void MoveOutput()
+    {
+        var dpi = VisualTreeHelper.GetDpi(this);
+        var screen = Forms.Screen.FromRectangle(area).WorkingArea;
+        double left = area.Right + 14;
+        if (left + 480 * dpi.DpiScaleX > screen.Right) left = area.Left - 490 * dpi.DpiScaleX;
+        double top = area.Top;
+        if (left < screen.Left) { left = screen.Left + 8; top = area.Bottom + 10; if (top + 140 > screen.Bottom) top = screen.Top + 8; }
+        popup.Left = left / dpi.DpiScaleX; popup.Top = top / dpi.DpiScaleY;
+    }
+    void Fail(string message) { Stop(); WindowState = WindowState.Normal; Status.Text = message; }
+    bool Focused() => target != IntPtr.Zero && ScreenApi.GetForegroundWindow() == target && ScreenApi.Title(target) == title && ScreenApi.Position(target) == bounds && ScreenApi.Clear(area, target);
+    async void Tick(object? sender, EventArgs e)
+    {
+        try
+        {
+            if (!Focused())
+            {
+                if (active) { Invalidate(); active = false; }
+                Status.Text = "暂停读取。请返回原网页，若标题或位置改变请重新框选。"; return;
+            }
+            active = true;
+            using var bmp = ScreenApi.Grab(area);
+            var png = ScreenApi.Png(bmp);
+            var hash = Convert.ToHexString(SHA256.HashData(png));
+            if (hash != previous)
+            {
+                revision.Next(); cancel.Cancel(); cancel.Dispose(); cancel = new();
+                previous = hash; sent = ""; popup.Hide(); Status.Text = "等待题区稳定…"; return;
+            }
+            if (reading || hash == sent) return;
+            sent = hash;
+            var seq = revision.Current; var mode = Mode.SelectedIndex; var selected = Kind.SelectedIndex;
+            Question? q = null;
+            if (mode != 2)
+            {
+                reading = true;
+                try
+                {
+                    if (mode == 0)
+                    {
+                        try
+                        {
+                            var a = area; var h = target;
+                            string text = await Task.Run(() => ScreenApi.VisibleText(h, a)).WaitAsync(TimeSpan.FromMilliseconds(1300));
+                            if (!revision.Accept(seq)) return;
+                            q = Question.Parse(text, selected);
+                        }
+                        catch (Exception) { q = null; }
+                    }
+                    if (q == null)
+                    {
+                        var clone = (Drawing.Bitmap)bmp.Clone();
+                        var text = await Task.Run(() => { using (clone) return ocr.Value.Read(clone); });
+                        if (!revision.Accept(seq)) return;
+                        q = Question.Parse(text, selected);
+                    }
+                }
+                catch (Exception ex) { if (revision.Accept(seq)) Fail(ex.Message); return; }
+                finally { reading = false; }
+            }
+            if(!revision.Accept(seq)) return;
+            if(!Focused()) {sent=""; return;}
+            var id = q == null ? hash : JsonSerializer.Serialize(q);
+            if (id == lastQuestion && current != null) { Present(); return; }
+            lastQuestion = id; current = null;
+            await Resolve(q, q == null ? Convert.ToBase64String(png) : null, seq, true);
+        }
+        catch (Exception ex) { Fail(ex.Message); }
+    }
+    async void Submit(object sender, RoutedEventArgs e)
+    {
+        Stop();
+        try { var q = Question.Parse(Manual.Text, Kind.SelectedIndex); await Resolve(q, null, revision.Current, false); }
+        catch (Exception ex) { Status.Text = ex.Message; }
+    }
+    async Task Resolve(Question? question, string? image, long seq, bool auto)
+    {
+        if (Bank.SelectedItem is not BankItem item) { Status.Text = "请先选择科目"; return; }
+        Status.Text = "查询中…";
+        try
+        {
+            var r = await Request<Result>(http, "api/resolve", new { bank = item.id, question, image }, cancel.Token);
+            if (!revision.Accept(seq)) return;
+            if (auto)
+            {
+                if (!Focused()) { sent=""; return; }
+                using var b = ScreenApi.Grab(area);
+                if (Convert.ToHexString(SHA256.HashData(ScreenApi.Png(b))) != previous) {sent=""; return;}
+            }
+            current = r;
+            if (!auto) { popup.Left = Left + 25; popup.Top = Top + 95; }
+            Present();
+        }
+        catch (Exception ex) { if (revision.Accept(seq)) Fail(ex is OperationCanceledException ? "连接超时" : ex.Message); }
+    }
+    void Preview(object sender, RoutedEventArgs e)
+    {
+        Stop(); current = new Result(new Question("single", "中国的首都是哪里？", ["上海", "广州", "北京"]), ["北京"], "北京是中国的首都。", "显示预览");
+        popup.Left = Left + 30; popup.Top = Top + 105; Present();
+    }
+    void StyleChanged(object sender, RoutedEventArgs e) { if (ready && current != null && popup.IsVisible) Present(); }
+    void Present()
+    {
+        if (current == null) return;
+        label.Text = current.Render(View.SelectedIndex);
+        label.FontSize = Size.Value;
+        label.Foreground = Ink.SelectedIndex switch { 1 => Brushes.White, 2 => Brushes.RoyalBlue, _ => Brushes.Black };
+        popup.Background = new SolidColorBrush(Color.FromArgb((byte)(255 * OpacitySlider.Value / 100), 255, 255, 255));
+        Status.Text = "答案来源 · " + current.source + "　拖动文字调整位置。";
+        if (!popup.IsVisible) popup.Show();
+    }
+}
+class Selector : Forms.Form
+{
+    Drawing.Point start;
+    public Drawing.Rectangle Selected;
+    public Selector()
+    {
+        FormBorderStyle = Forms.FormBorderStyle.None; StartPosition = Forms.FormStartPosition.Manual;
+        Bounds = Forms.SystemInformation.VirtualScreen; TopMost = true; Cursor = Forms.Cursors.Cross;
+        BackColor = Drawing.Color.FromArgb(18, 45, 57); Opacity = .32; DoubleBuffered = true;
+        KeyDown += (_, e) => { if (e.KeyCode == Forms.Keys.Escape) Close(); };
+        MouseDown += (_, e) => { if (e.Button == Forms.MouseButtons.Right) Close(); else start = e.Location; };
+        MouseMove += (_, e) => { if (e.Button == Forms.MouseButtons.Left) { Selected = Drawing.Rectangle.FromLTRB(Math.Min(start.X, e.X), Math.Min(start.Y, e.Y), Math.Max(start.X, e.X), Math.Max(start.Y, e.Y)); Invalidate(); } };
+        Paint += (_, e) => { e.Graphics.FillRectangle(Drawing.Brushes.White, Selected); e.Graphics.DrawRectangle(Drawing.Pens.Aqua, Selected); };
+        MouseUp += (_, e) => { if (Selected.Width >= 80 && Selected.Height >= 28 && (long)Selected.Width * Selected.Height <= 6000000) { Selected.Offset(Left, Top); DialogResult = Forms.DialogResult.OK; } Close(); };
+    }
+}

@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width, initial-scale=1"
+  />
+  <title>练习桌 · 共享题库</title
+  ><link rel="stylesheet" href="/static/style.css" />
+  <body>
+    <header>
+      <div class="brand"><i>练</i>练习桌</div>
+      <nav id="nav"></nav>
+      <button id="logout" hidden>退出</button>
+    </header>
+    <main>
+      <div id="notice" role="status"></div>
+      <section id="login">
+        <small>提供给练习小组</small>
+        <h1>登录练习桌</h1>
+        <p>在不同电脑上使用同一份科目题库。</p>
+        <form id="sign">
+          <label
+            >账号<input required id="uname" autocomplete="username" /></label
+          ><label
+            >密码<input
+              required
+              id="pass"
+              type="password"
+              autocomplete="current-password"
+          /></label>
+          <button class="primary">登录</button>
+        </form>
+        <a href="/static/demo.html" target="_blank">打开模拟练习页 ↗</a>
+      </section>
+      <section id="page" hidden></section>
+    </main>
+    <script src="/static/app.js"></script>
+  </body>
+</html>
