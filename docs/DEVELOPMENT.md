@@ -6,7 +6,7 @@
 - server/static 为原生 HTML、CSS、JavaScript，无打包依赖。管理接口仅对 admin 开放。脚本通过 Bearer 令牌访问，不将令牌写入本地存储。
 - client 为 .NET 10 WPF，使用 WinForms 框选、Windows UI Automation 和 ONNX Runtime。题区内容变化会立即使之前的结果失效，两帧相同再读取，回显前再次检查画面、窗口和版本。首次登录后使用服务端返回的题库 ID。
 - POST /api/login 接收 name、password。GET /api/banks 列出可用科目。POST /api/resolve 接收 bank 与 question 或 image，后两者二选一。question 字段为 type、stem、options、blanks、complete。image 为 PNG 或 JPEG 的 Base64 字符串。返回 question、answers、source、explanation。HTTP 请求直接等待共享任务，无需单独轮询。
-- 账号注册、停用和授权使用 /api/users。题库编辑、检索和下架分别为 /api/bank、/api/questions 和 /api/remove/{id}。/api/config 保存配置。/api/test/text 和 /api/test/vision 测试真实提供商。
+- 账号注册、停用和密码修改使用 /api/users。题库编辑、检索和下架分别为 /api/bank、/api/questions 和 /api/remove/{id}。/api/config 保存配置。/api/test/text 和 /api/test/vision 测试真实提供商。
 
 ## 本地测试和构建
 
@@ -21,6 +21,19 @@ dotnet publish client -c Release -r win-x64 --self-contained -o dist/PracticeDes
 ~~~
 
 在 Windows 上运行 dist/PracticeDesk/PracticeDesk.exe --smoke，退出码应为 0。该检查加载 OCR、执行简单识别、检查选项映射并初始化 WPF 窗口。实际网页另测。更新 VERSION 为新版本号（例如 v0.1.1）并推送 main，GitHub Actions 会自动测试、打包并创建 Release。不要复用已发布的标签。
+
+## 中文 OCR 回归
+
+本地准备 Noto Sans CJK SC 字体、Pillow 和带 Chromium 的 Python Playwright。可设置 CHROMIUM 指向已安装的浏览器可执行文件。先执行 python tools/model.py，再从仓库根目录运行以下命令。只渲染脚本内的合成练习题，数据保存在被忽略的 dist 下。
+
+~~~sh
+python tests/Ocr/samples.py dist/samples
+dotnet run --project tests/Ocr -c Release -- dist/samples
+python tests/Ocr/samples.py dist/holdout --holdout
+dotnet run --project tests/Ocr -c Release -- dist/holdout
+~~~
+
+测试直接运行客户端的 C# OCR 引擎和题目解析器。核对题型、题干、每个选项及顺序，只统一中英文问号和填空标记。只要有一道未匹配，命令就返回非零。v0.1.3 在 Linux Chromium 131 环境下用 15、18、20 像素三种版式，开发样本 20 题共 60 张全部匹配，另 10 题共 30 张独立样本匹配 29 张。“旧报纸”曾被多识别出一个 I。此结果不等于实际网站准确率，系统字体和缩放也会影响结果。
 
 ## 实机验收
 

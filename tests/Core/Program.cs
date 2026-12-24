@@ -12,6 +12,8 @@ Check(Question.Parse("简答题\n请简述光合作用。",0).type=="short");
 var one=Question.Parse("单选题\n中国的首都是哪里？\nA.上海\nB.广州\nC.北京\nD.深圳",0);
 Check(new Result(one,["北京"],"","题库").Render(1)=="C 北京");
 try{Question.Parse("单选题\n新题目\nA.一\nC.三",0);throw new Exception("Missing option accepted");}catch(FormatException){}
+Check(Question.ParseOcr("填空题\n一年有___个月，一周有（ )天。", 0).stem=="一年有____个月，一周有____天。");
+Check(Question.ParseOcr("简答题\n请解释变量 a_b。", 0).stem=="请解释变量 a_b。");
 var revision=new Revision();
 for(int i=0;i<100;i++){long old=revision.Current;revision.Next();Check(!revision.Accept(old)&&revision.Accept(old+1));}
 const string body = "第一段，保留换行。\n第二段。";

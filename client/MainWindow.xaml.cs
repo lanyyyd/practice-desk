@@ -165,7 +165,7 @@ public partial class MainWindow : Window
             var banks = await Request<BankItem[]>(http, "api/banks");
             Bank.ItemsSource = banks; Bank.SelectedIndex = banks.Length > 0 ? 0 : -1;
             Session.Visibility = Exit.Visibility = Visibility.Visible; LoginPanel.Visibility = Visibility.Collapsed;
-            Status.Text = banks.Length > 0 ? "选择练习网页，再框选题区。" : "尚未分配题库，请联系管理员。";
+            Status.Text = banks.Length > 0 ? "选择练习网页，再框选题区。" : "暂无已启用的题库，请联系管理员。";
         }
         catch (Exception ex) { Status.Text = ex.Message; }
         finally { Login.IsEnabled = true; }
@@ -277,7 +277,7 @@ public partial class MainWindow : Window
                         var clone = (Drawing.Bitmap)bmp.Clone();
                         var text = await Task.Run(() => { using (clone) return ocr.Value.Read(clone); });
                         if (!revision.Accept(seq)) return;
-                        q = Question.Parse(text, selected);
+                        q = Question.ParseOcr(text, selected);
                     }
                 }
                 catch (Exception ex) { if (revision.Accept(seq)) Fail(ex.Message); return; }

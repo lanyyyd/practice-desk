@@ -59,4 +59,4 @@ jobs:
         run: |
           $v = (Get-Content VERSION -Raw).Trim()
           if ($v -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid version' }
-          gh release create $v PracticeDesk-win-x64.zip PracticeDesk-server.zip --target $env:GITHUB_SHA --title "Practice Desk $v" --notes "Windows x64 便携客户端和免 Docker 服务端。请先阅读 README 与 docs/DEPLOY.md。"
+          gh release create $v PracticeDesk-win-x64.zip PracticeDesk-server.zip server/static/AGENT.md --target $env:GITHUB_SHA --title "Practice Desk $v" --notes "Windows x64 便携客户端、免 Docker 服务端和 Agent 导入指南。更新前请备份数据目录。全部启用的题库对所有成员开放。"

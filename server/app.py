@@ -7,7 +7,7 @@ from fastapi import FastAPI, Depends, Request, HTTPException, Header
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.exceptions import RequestValidationError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from cryptography.fernet import Fernet
 from PIL import Image, ImageDraw
 from . import model
@@ -66,7 +66,7 @@ def secret(p, salt=None):
 
 def save(bank, q, r):
     write(
-        "insert or replace into questions(bank,exact,loose,question,result) values(?,?,?,?,?)",
+        "insert into questions(bank,exact,loose,question,result) values(?,?,?,?,?)",
         bank,
         fingerprint(q),
         fingerprint(q, True),
@@ -90,13 +90,35 @@ def init():
     db.row_factory = sqlite3.Row
     db.executescript("""
     pragma journal_mode=WAL;
-    create table if not exists users(name text primary key, password text, admin integer default 0, enabled integer default 1,banks text);
+    create table if not exists users(name text primary key, password text, admin integer default 0, enabled integer default 1);
+    create table if not exists agent_key(id integer primary key, digest text not null, expires integer not null);
     create table if not exists banks(id integer primary key,name text unique, enabled integer default 1);
     create table if not exists questions(id integer primary key autoincrement, bank integer,exact text,loose text,question text,result text,unique(bank,exact));
     create index if not exists fuzzy on questions(bank,loose);
     create table if not exists settings(id integer primary key, secret blob);
     create table if not exists events(id integer primary key, ts integer, name text, bank integer, action text, ms integer);
     """)
+    # Keep text, answers and row ids intact. A duplicate legacy spelling
+    # may coexist with the canonical key and must never overwrite its answer.
+    if one("pragma user_version")[0] == 0:
+        write("begin immediate")
+        try:
+            for item in rows(
+                "select id, question from questions where question like '%blank%'"
+            ):
+                q = Question.model_validate_json(item["question"])
+                if q.type == "blank":
+                    write(
+                        "update or ignore questions set exact=?, loose=? where id=?",
+                        fingerprint(q),
+                        fingerprint(q, True),
+                        item["id"],
+                    )
+            write("pragma user_version=1")
+            write("commit")
+        except Exception:
+            write("rollback")
+            raise
     row = one("select secret from settings where id=1")
     config = DEFAULT | (json.loads(cipher.decrypt(row[0])) if row else {})
     gate = asyncio.Semaphore(config["parallel"])
@@ -113,7 +135,7 @@ def with_initial_data(pw):
     write("begin immediate")
     try:
         write(
-            "insert into users(name,password,admin,banks) values('admin',?,1,'[]')",
+            "insert into users(name,password,admin) values('admin',?,1)",
             secret(pw),
         )
         write("insert into banks(name) values('示例 · 常识练习')")
@@ -162,6 +184,10 @@ async def limits(req, call_next):
 
 @api.exception_handler(RequestValidationError)
 async def invalid(req, exc):
+    if req.url.path == "/api/agent/questions":
+        problem = exc.errors()[0]
+        field = ".".join(str(x) for x in problem["loc"][1:]) or "body"
+        return JSONResponse({"detail": field + " " + problem["msg"]}, status_code=422)
     return JSONResponse({"detail": "请检查字段、题目完整性和密码长度"}, status_code=422)
 
 
@@ -183,7 +209,7 @@ def event(name, bank, action, ms=0):
 
 class Login(BaseModel):
     name: str = Field(pattern=r"^[\w.-]{1,32}$")
-    password: str = Field(min_length=10, max_length=160)
+    password: str = Field(min_length=7, max_length=160)
 
 
 @api.post("/api/login")
@@ -240,17 +266,17 @@ async def logout(u=Depends(user)):
     return {}
 
 
-def access(u, b):
-    return (u["admin"] or b in json.loads(u["banks"])) and one(
-        "select 1 from banks where id=? and enabled", b
-    )
+def enabled(bank):
+    return one("select 1 from banks where id=? and enabled", bank)
+
+
+def shared_banks():
+    return rows("select id,name from banks where enabled order by id")
 
 
 @api.get("/api/banks")
 async def banks(u=Depends(user)):
-    return [
-        r for r in rows("select id,name from banks where enabled") if access(u, r["id"])
-    ]
+    return shared_banks()
 
 
 def lookup(bank, q):
@@ -286,6 +312,10 @@ async def work(bank, q, name):
             raise HTTPException(503, "题库未命中，请管理员配置模型")
         event(name, bank, "解题")
         result = await model.solve(config, q)
+        # Import may have completed while the provider was answering.
+        imported = lookup(bank, q)
+        if imported:
+            return imported
         save(bank, q, result)
         return result
 
@@ -305,8 +335,8 @@ class Query(BaseModel):
 @api.post("/api/resolve")
 async def resolve(d: Query, u=Depends(user)):
     bank = d.bank
-    if not access(u, bank):
-        raise HTTPException(403, "无权使用此题库")
+    if not enabled(bank):
+        raise HTTPException(403, "题库不存在或已停用")
     if bool(d.image) == bool(d.question):
         raise HTTPException(422, "须提供图片或题目中的一种")
     start = time.monotonic()
@@ -328,8 +358,8 @@ async def resolve(d: Query, u=Depends(user)):
                 t = jobs[k] = asyncio.create_task(work(bank, q, name))
                 t.add_done_callback(lambda t: finished(k, t))
             result = await asyncio.shield(jobs[k])
-        active = await user("Bearer " + u["token"])
-        if not access(active, bank):
+        await user("Bearer " + u["token"])
+        if not enabled(bank):
             raise HTTPException(403, "题库已停用")
         out = project(q, result)
         event(name, bank, source, (time.monotonic() - start) * 1000)
@@ -344,7 +374,6 @@ async def resolve(d: Query, u=Depends(user)):
 class Account(Login):
     password: str = Field(default="", max_length=160)
     enabled: bool = True
-    banks: list[int]
     new: bool = False
 
 
@@ -355,23 +384,21 @@ async def users(d: Account, u=Depends(admin)):
     old = one("select * from users where name=?", d.name)
     if d.new == bool(old):
         raise HTTPException(409, "用户已存在或状态改变，请刷新")
-    if (not old or d.password) and len(d.password) < 10:
-        raise HTTPException(400, "密码至少 10 位")
+    if (not old or d.password) and len(d.password) < 7:
+        raise HTTPException(400, "密码至少 7 位")
     pw = await asyncio.to_thread(secret, d.password) if d.password else old["password"]
     if d.new:
         write(
-            "insert into users(password,enabled,banks,name) values(?,?,?,?)",
+            "insert into users(password,enabled,name) values(?,?,?)",
             pw,
             d.enabled,
-            json.dumps(d.banks),
             d.name,
         )
     else:
         write(
-            "update users set password=?,enabled=?,banks=? where name=? and admin=0",
+            "update users set password=?,enabled=? where name=? and admin=0",
             pw,
             d.enabled,
-            json.dumps(d.banks),
             d.name,
         )
     for k, v in list(sessions.items()):
@@ -467,7 +494,8 @@ async def overview(u=Depends(admin)):
         int(time.time()) - 86400,
     )
     return dict(
-        users=rows("select name,enabled,banks from users where admin=0"),
+        users=rows("select name,enabled from users where admin=0"),
+        agent_expires=one("select coalesce(max(expires),0) from agent_key")[0],
         banks=rows(
             "select b.*,count(q.id) as n from banks b left join questions q on q.bank=b.id group by b.id"
         ),
@@ -493,6 +521,90 @@ async def remove(qid: int, u=Depends(admin)):
     write("delete from questions where id=?", qid)
     event(u["name"], 0, "下架题目 " + str(qid))
     return {}
+
+
+@api.post("/api/admin/agent-key")
+async def issue_key(u=Depends(admin)):
+    token = "pd_import_" + secrets.token_urlsafe(32)
+    expires = int(time.time()) + 30 * 86400
+    write(
+        "insert or replace into agent_key values(1,?,?)",
+        hashlib.sha256(token.encode()).hexdigest(),
+        expires,
+    )
+    event(u["name"], 0, "生成导入密钥")
+    return dict(token=token, expires=expires)
+
+
+@api.post("/api/admin/agent-key/revoke")
+async def revoke_key(u=Depends(admin)):
+    write("delete from agent_key")
+    event(u["name"], 0, "撤销导入密钥")
+    return {}
+
+
+async def importer(authorization: Annotated[str, Header()] = ""):
+    row = one("select digest,expires from agent_key where id=1")
+    prefix = "Bearer "
+    if (
+        not authorization.startswith(prefix + "pd_import_")
+        or not row
+        or row["expires"] <= time.time()
+        or not hmac.compare_digest(
+            hashlib.sha256(authorization[len(prefix) :].encode()).hexdigest(),
+            row["digest"],
+        )
+    ):
+        raise HTTPException(401, "导入密钥无效或已过期")
+
+
+@api.get("/api/agent/banks")
+async def agent_banks(_=Depends(importer)):
+    return shared_banks()
+
+
+class ImportQuestion(Question):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class ImportItem(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    bank: int = Field(ge=1, le=2**63 - 1)
+    question: ImportQuestion
+    answers: list[str] = Field(min_length=1, max_length=30)
+    explanation: str = Field(default="", max_length=2500)
+
+
+@api.post("/api/agent/questions")
+async def agent_question(d: ImportItem, _=Depends(importer)):
+    if not enabled(d.bank):
+        raise HTTPException(403, "题库不存在或已停用")
+    q = d.question
+    try:
+        result = validate(q, dict(answers=d.answers, explanation=d.explanation))
+        project(q, result)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    # Same deduplication key as normal queries. Never replace an existing record.
+    old = one(
+        "select id,result from questions where bank=? and exact=?",
+        d.bank,
+        fingerprint(q),
+    )
+    if old:
+        previous = json.loads(old["result"])["answers"]
+        same = (
+            set(previous) == set(result["answers"])
+            if q.type == "multi"
+            else previous == result["answers"]
+        )
+        if not same:
+            raise HTTPException(409, "已有不同答案，未覆盖，请管理员核对")
+        return dict(status="duplicate", bank=d.bank, id=old["id"])
+    save(d.bank, q, result)
+    qid = one("select last_insert_rowid()")[0]
+    event("Agent", d.bank, "导入题目 " + str(qid))
+    return dict(status="created", bank=d.bank, id=qid)
 
 
 @api.get("/api/demo")

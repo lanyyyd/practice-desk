@@ -61,7 +61,7 @@ $("sign").onsubmit = run(async () => {
   $("pass").value = "";
   $("login").hidden = true;
   $("page").hidden = $("logout").hidden = false;
-  const menu = admin ? ["概览", "账号", "题库", "模型", "练习"] : ["练习"];
+  const menu = admin ? ["概览", "账号", "题库", "Agent 导入", "模型", "练习"] : ["练习"];
   $("nav").innerHTML = menu.map((t) => "<button>" + t + "</button>").join("");
   for (const el of $("nav").children)
     el.onclick = run(() => load(el.textContent));
@@ -102,7 +102,7 @@ async function load(name) {
   if (s !== serial) return;
   state = d;
   $("page").innerHTML = "<h1>" + name + '</h1><div id="body"></div>';
-  ({ 概览: overview, 账号: users, 题库: banks, 模型: config, 练习: practice })[
+  ({ 概览: overview, 账号: users, 题库: banks, "Agent 导入": agent, 模型: config, 练习: practice })[
     name
   ]();
 }
@@ -149,9 +149,7 @@ function overview() {
 }
 function users() {
   $("body").innerHTML =
-    '<div class="split"><article><h2 id="heading">注册账号</h2><form id="edit"><label>账号<input id="name" required></label><label>密码<input id="pwd" type="password" minlength="10" placeholder="至少 10 位，编辑时留空可保留原密码" autocomplete="new-password"></label>允许访问的科目<div class="row">' +
-    state.banks.map((b) => check("b" + b.id, esc(b.name), false)).join("") +
-    "</div>" +
+    '<div class="split"><article><h2 id="heading">注册账号</h2><form id="edit"><label>账号<input id="name" required></label><label>密码<input id="pwd" type="password" required minlength="7" maxlength="160" placeholder="至少 7 位，可使用纯数字" autocomplete="new-password"></label><p>所有成员都能使用全部已启用题库。</p>' +
     check("enable", "允许登录", true) +
     '<div class="row"><button class="primary">保存</button><button type="button" id="cancel">重置表单</button></div></form></article><div class="panel"><h2>成员 · ' +
     state.users.length +
@@ -173,9 +171,8 @@ function users() {
         $("name").disabled = true;
         $("pwd").value = "";
         $("enable").checked = u.enabled;
-        state.banks.forEach(
-          (b) => ($("b" + b.id).checked = JSON.parse(u.banks).includes(b.id)),
-        );
+        $("pwd").required = false;
+        $("pwd").placeholder = "留空保留原密码，修改时至少 7 位";
       }),
   );
   $("cancel").onclick = users;
@@ -185,7 +182,6 @@ function users() {
       new: !$("name").disabled,
       password: $("pwd").value,
       enabled: $("enable").checked,
-      banks: state.banks.filter((b) => $("b" + b.id).checked).map((b) => b.id),
     });
     await load(page);
     say("账号已保存");
@@ -279,6 +275,58 @@ function banks() {
     return find();
   });
   run(find)();
+}
+function agent() {
+  const expires = state.agent_expires * 1000;
+  const active = expires > Date.now();
+  $("body").innerHTML = `
+    <article><h2>逐题导入</h2>
+      <p>让 Agent 读取你提供的文档或文字，选择已启用的科目并逐题上传。已有题目的答案不会被覆盖。</p>
+      <div class="row"><a href="/static/AGENT.md" download="AGENT.md">下载 Agent 使用文档</a>
+      <button id="copyGuide">复制文档</button></div>
+      <label>服务器根地址<input readonly id="origin"></label>
+      <p>请通过安全的密钥配置将下方密钥交给 Agent，无需提供管理密码或模型密钥。</p>
+    </article>
+    <article><h2>导入密钥</h2>
+      <p id="keyStatus"></p><div class="row">
+      <button id="issue" class="primary">${active ? "重新生成" : "生成密钥"}</button>
+      <button id="revoke" ${active ? "" : "disabled"}>撤销密钥</button></div>
+      <section id="once" hidden><label>仅显示一次，离开本页前请保存<input readonly id="secret" autocomplete="off"></label>
+      <button id="copyKey">复制密钥</button></section>
+      <p>有效期 30 天，仅可列出题库并新增题目。重新生成会使旧密钥立即失效。</p></article>
+    <article><h2>可导入题库</h2>${table(["ID", "科目", "题数"],
+      state.banks.filter(b => b.enabled).map(b => [b.id, esc(b.name), b.n]))}</article>`;
+  $("origin").value = location.origin;
+  $("keyStatus").textContent = active ? "有效至 " + new Date(expires).toLocaleString() : "暂无有效密钥";
+  $("copyGuide").onclick = run(async () => {
+    const response = await fetch("/static/AGENT.md");
+    if (!response.ok) throw Error("读取文档失败");
+    await navigator.clipboard.writeText(await response.text());
+    say("已复制文档，另行提供服务器地址和密钥");
+  });
+  $("issue").onclick = run(async () => {
+    if (active && !confirm("旧密钥将立即失效，确定重新生成？")) return;
+    const current = serial;
+    $("issue").disabled = true;
+    let data;
+    try { data = await api("admin/agent-key", {}); }
+    catch (e) { if (current === serial) $("issue").disabled = false; throw e; }
+    if (current !== serial) return;
+    $("secret").value = data.token;
+    $("once").hidden = false;
+    $("revoke").disabled = false;
+    $("keyStatus").textContent = "有效至 " + new Date(data.expires * 1000).toLocaleString();
+  });
+  $("copyKey").onclick = run(async () => {
+    await navigator.clipboard.writeText($("secret").value);
+    say("已复制导入密钥");
+  });
+  $("revoke").onclick = run(async () => {
+    if (!confirm("立即撤销当前导入密钥？")) return;
+    await api("admin/agent-key/revoke", {});
+    await load(page);
+    say("已撤销");
+  });
 }
 function config() {
   let c = state.settings;

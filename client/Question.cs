@@ -10,6 +10,15 @@ public record Question(string type, string stem, string[] options, int blanks = 
 {
     static readonly string[] Kinds = { "", "single", "multi", "judge", "blank", "short" };
     static readonly string[] Names = { "", "单选", "多选", "判断", "填空", "简答" };
+    public static Question ParseOcr(string text, int selected)
+    {
+        var q = Parse(text, selected);
+        if (q.type != "blank") return q;
+        // OCR can render one blank as one or more underscores or empty brackets.
+        string stem = Regex.Replace(q.stem, @"_{2,}|(?<![A-Za-z0-9])_(?![A-Za-z0-9])|[（(]\s*[）)]", "____");
+        return q with { stem = stem };
+    }
+
     public static Question Parse(string text, int selected)
     {
         string kind = Kinds[selected];

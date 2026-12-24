@@ -92,7 +92,10 @@ def key(q, loose=False):
         q.stem + " " + " ".join(q.options),
     ):
         opts.sort()
-    return json.dumps([q.type, clean(q.stem), opts, q.blanks], ensure_ascii=False)
+    stem = clean(q.stem)
+    if q.type == "blank":
+        stem = re.sub(r"_{2,}|[（(]\s*[）)]", "____", stem)
+    return json.dumps([q.type, stem, opts, q.blanks], ensure_ascii=False)
 
 
 def fingerprint(q, loose=False):
