@@ -7,7 +7,7 @@ using System.Linq;
 using System.Windows.Automation;
 using System.Collections.Generic;
 using System.IO;
-using System.Security.Cryptography;
+using System.Buffers;
 namespace Desk;
 
 static class Capture
@@ -39,6 +39,34 @@ static class Capture
         using var graphics = Graphics.FromImage(frame);
         graphics.SetClip(covered);
         graphics.DrawImageUnscaled(clean, 0, 0);
+    }
+
+    public static bool SameExceptTint(Bitmap original, Bitmap frame)
+    {
+        if (original.Size != frame.Size) return false;
+        var rect = new Rectangle(Point.Empty, frame.Size);
+        int length = frame.Width * 4;
+        var buffer = ArrayPool<byte>.Shared.Rent(length * 2);
+        BitmapData? a = null, b = null;
+        try
+        {
+            a = original.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+            b = frame.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+            for (int y = 0; y < frame.Height; y++)
+            {
+                Marshal.Copy(a.Scan0 + y * a.Stride, buffer, 0, length);
+                Marshal.Copy(b.Scan0 + y * b.Stride, buffer, length, length);
+                if (!AnswerVisibility.SameExceptTint(buffer.AsSpan(0, length), buffer.AsSpan(length, length)))
+                    return false;
+            }
+            return true;
+        }
+        finally
+        {
+            if (b != null) frame.UnlockBits(b);
+            if (a != null) original.UnlockBits(a);
+            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        }
     }
 
     public static Bitmap Grab(Rectangle r)

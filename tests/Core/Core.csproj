@@ -8,5 +8,6 @@
     <Compile Include="../../client/Revision.cs" />
     <Compile Include="../../client/PopupPlacement.cs" />
     <Compile Include="../../client/AnswerCopy.cs" />
+    <Compile Include="../../client/AnswerVisibility.cs" />
   </ItemGroup>
 </Project>

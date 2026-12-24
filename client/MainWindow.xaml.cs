@@ -34,6 +34,7 @@ public partial class MainWindow : Window
     string title = "", previous = "", sent = "", lastQuestion = "";
     bool ready, reading, active, finishing;
     readonly Revision revision = new();
+    readonly AnswerVisibility visibility = new();
     CancellationTokenSource cancel = new();
     [STAThread]
     public static int Main(string[] args)
@@ -109,6 +110,8 @@ public partial class MainWindow : Window
             View.SelectedIndex = i;
             OpacitySlider.Value = i * 30;
             Present();
+            if (!visibility.Protected(Environment.TickCount64))
+                throw new InvalidOperationException("Newly shown popup was not protected");
             Flush();
             AssertNear(output.Bounds.Location, pin);
         }
@@ -123,6 +126,13 @@ public partial class MainWindow : Window
             new Drawing.Rectangle(0, 20, 30, 30));
         if (!ScreenApi.Png(baseline).SequenceEqual(ScreenApi.Png(screen)))
             throw new InvalidOperationException("Overlay incorrectly detected as a page change");
+        using (var g = Drawing.Graphics.FromImage(screen))
+            g.Clear(Drawing.Color.FromArgb(20, 24, 30));
+        if (!ScreenApi.SameExceptTint(baseline, screen))
+            throw new InvalidOperationException("Hover tint was treated as a new question");
+        screen.SetPixel(99, 69, Drawing.Color.White);
+        if (ScreenApi.SameExceptTint(baseline, screen))
+            throw new InvalidOperationException("Contrasting content change was lost");
     }
 
     public MainWindow()
@@ -221,7 +231,9 @@ public partial class MainWindow : Window
         Status.Text = "已恢复居中。按住答案文字或周围留白可拖动。";
     }
     void Fail(string message) { Stop(); WindowState = WindowState.Normal; Status.Text = message; }
-    bool Focused() => target != IntPtr.Zero && ScreenApi.GetForegroundWindow() == target && ScreenApi.Title(target) == title && ScreenApi.Position(target) == bounds && ScreenApi.Clear(area, target, output.Handle);
+    bool BoundWindowActive() => target != IntPtr.Zero && ScreenApi.GetForegroundWindow() == target &&
+        ScreenApi.Title(target) == title && ScreenApi.Position(target) == bounds;
+    bool Focused() => BoundWindowActive() && ScreenApi.Clear(area, target, output.Handle);
     async void Tick(object? sender, EventArgs e)
     {
         try
@@ -231,6 +243,9 @@ public partial class MainWindow : Window
             if (output.Dragging || (popup.IsVisible && popup.IsActive)) return;
             if (!Focused())
             {
+                // A temporary tooltip can cover a sample point. Never capture
+                // through it; keep the answer only on the same bound page.
+                if (popup.IsVisible && visibility.Protected(Environment.TickCount64) && BoundWindowActive()) return;
                 if (active) { Invalidate(); active = false; }
                 Status.Text = "暂停读取。请返回原网页，若标题或位置改变请重新框选。"; return;
             }
@@ -244,13 +259,21 @@ public partial class MainWindow : Window
                 ScreenApi.IgnoreOverlay(bmp, cleanFrame, area, output.Bounds);
             var png = ScreenApi.Png(bmp);
             var hash = Convert.ToHexString(SHA256.HashData(png));
-            if (hash != previous)
+            bool changed = hash != previous;
+            // Compare to the original clean frame, not to consecutive tinted
+            // frames. A gradual transition must not move the baseline.
+            if (changed && cleanFrame != null && sent == previous && sent.Length > 0 &&
+                ScreenApi.SameExceptTint(cleanFrame, bmp)) changed = false;
+            if (showing && !visibility.ShouldRefresh(changed, Environment.TickCount64)) return;
+            if (changed)
             {
                 revision.Next(); cancel.Cancel(); cancel.Dispose(); cancel = new();
                 previous = showing ? "" : hash;
                 sent = ""; popup.Hide(); Status.Text = "等待题区稳定…"; return;
             }
-            if (showing || reading || hash == sent) return;
+            // With a tolerated tint, hash can differ even though this exact
+            // page already has an outstanding request. Do not submit twice.
+            if (showing || reading || previous == sent) return;
             cleanFrame?.Dispose();
             cleanFrame = (Drawing.Bitmap)bmp.Clone();
             sent = hash;
@@ -310,7 +333,8 @@ public partial class MainWindow : Window
             {
                 if (!Focused()) { sent=""; return; }
                 using var b = ScreenApi.Grab(area);
-                if (Convert.ToHexString(SHA256.HashData(ScreenApi.Png(b))) != previous) {sent=""; return;}
+                if (Convert.ToHexString(SHA256.HashData(ScreenApi.Png(b))) != previous &&
+                    (cleanFrame == null || !ScreenApi.SameExceptTint(cleanFrame, b))) {sent=""; return;}
             }
             current = r;
             Present();
@@ -341,9 +365,11 @@ public partial class MainWindow : Window
         label.Foreground = Ink.SelectedIndex switch { 1 => Brushes.White, 2 => Brushes.RoyalBlue, _ => Brushes.Black };
         popup.Background = new SolidColorBrush(Color.FromArgb((byte)(255 * OpacitySlider.Value / 100), 255, 255, 255));
         Status.Text = "答案来源 · " + current.source + "　拖动文字调整位置。";
-        if (!popup.IsVisible) popup.Show();
+        bool opening = !popup.IsVisible;
+        if (opening) popup.Show();
         popup.UpdateLayout();
         output.Reposition();
+        if (opening) visibility.Shown(Environment.TickCount64);
     }
 }
 class Selector : Forms.Form

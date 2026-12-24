@@ -72,3 +72,21 @@ Check(position.Locate(display, work, small) == new Point(0, 0));
 position.Reset();
 Check(position.Locate(display, work, small) == new Point(910, 520));
 Console.WriteLine("Popup centering, drag offsets, resize, monitor bounds and reset OK");
+
+var visibility = new AnswerVisibility();
+visibility.Shown(10000);
+Check(!visibility.ShouldRefresh(true, 10400));
+Check(!visibility.ShouldRefresh(true, 11999));
+Check(visibility.ShouldRefresh(true, 12000));
+visibility.Shown(12200);
+Check(!visibility.ShouldRefresh(true, 12300));
+Check(!visibility.ShouldRefresh(false, 14199));
+Check(!visibility.ShouldRefresh(true, 14200)); // A single changed frame.
+Check(!visibility.ShouldRefresh(false, 14600));
+Check(!visibility.ShouldRefresh(true, 15000));
+Check(visibility.ShouldRefresh(true, 15400));
+byte[] original = [255, 255, 255, 0, 50, 50, 50, 255];
+Check(AnswerVisibility.SameExceptTint(original, [255, 241, 225, 255, 51, 48, 48, 0]));
+Check(!AnswerVisibility.SameExceptTint(original, [255, 255, 255, 0, 50, 50, 255, 0]));
+Check(!AnswerVisibility.SameExceptTint(original, [255, 255, 255, 0]));
+Console.WriteLine("Two-second display, transient refresh and hover tint tests OK");
