@@ -23,6 +23,8 @@ public partial class MainWindow : Window
     readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(400) };
     readonly TextBlock label = new() { TextWrapping = TextWrapping.Wrap, MaxWidth = 460, Padding = new Thickness(10), FontWeight = FontWeights.Medium };
     readonly Window popup = new() { Title = "练习答案", AllowsTransparency = true, WindowStyle = WindowStyle.None, Topmost = true, ShowActivated = false, ResizeMode = ResizeMode.NoResize, ShowInTaskbar = false, SizeToContent = SizeToContent.WidthAndHeight, MaxHeight = 350, Background = Brushes.Transparent };
+    readonly AnswerWindow output;
+    Drawing.Bitmap? cleanFrame;
     readonly Lazy<LocalOcr> ocr = new(() => new LocalOcr());
     HttpClient http = new(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(195) };
     Result? current;
@@ -59,18 +61,77 @@ public partial class MainWindow : Window
                     if (AnswerCopy.TryCopy(test, true, WriteAnswer) != AnswerCopy.Outcome.Copied ||
                         Clipboard.GetText(TextDataFormat.UnicodeText) != test.answers[0]) return 4;
                 }
-                var app = new Application(); var w = new MainWindow(); w.Close();
+                var app = new Application();
+                var w = new MainWindow();
+                if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true")
+                    w.CheckPopup();
+                w.Close();
                 return 0;
             }
-            catch (Exception e) { Console.Error.WriteLine(e); return 1; }
+            catch (Exception e)
+            {
+                if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true")
+                    File.WriteAllText("smoke-error.txt", e.ToString());
+                Console.Error.WriteLine(e);
+                return 1;
+            }
         }
         return new Application().Run(new MainWindow());
     }
+    // Exercise the actual layered HWND on the disposable Windows runner.
+    // Use deterministic cursor coordinates without moving the system pointer.
+    void CheckPopup()
+    {
+        void Flush() => Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+        void AssertNear(Drawing.Point actual, Drawing.Point expected)
+        {
+            if (Math.Abs(actual.X - expected.X) > 1 || Math.Abs(actual.Y - expected.Y) > 1)
+                throw new InvalidOperationException($"Popup at {actual}, expected {expected}");
+        }
+        Show();
+        Preview(this, new RoutedEventArgs());
+        Flush();
+        var display = Forms.Screen.FromHandle(new System.Windows.Interop.WindowInteropHelper(this).Handle);
+        var expected = new PopupPlacement();
+        void CheckCenter() => AssertNear(output.Bounds.Location,
+            expected.Locate(display.Bounds, display.WorkingArea, output.Bounds.Size));
+        CheckCenter();
+        var pin = new Drawing.Point(display.WorkingArea.Left + 30, display.WorkingArea.Top + 60);
+        var offset = new Drawing.Size(10, 10);
+        if (!output.BeginDrag(output.Bounds.Location + offset)) throw new InvalidOperationException("Mouse capture failed");
+        output.DragTo(pin + offset);
+        output.EndDrag();
+        Flush();
+        AssertNear(output.Bounds.Location, pin);
+        for (int i = 0; i < 4; i++)
+        {
+            popup.Hide();
+            View.SelectedIndex = i;
+            OpacitySlider.Value = i * 30;
+            Present();
+            Flush();
+            AssertNear(output.Bounds.Location, pin);
+        }
+        output.Center();
+        Flush();
+        CheckCenter();
+        using var baseline = new Drawing.Bitmap(100, 70, Drawing.Imaging.PixelFormat.Format32bppRgb);
+        using var screen = (Drawing.Bitmap)baseline.Clone();
+        using (var g = Drawing.Graphics.FromImage(screen))
+            g.FillRectangle(Drawing.Brushes.White, 20, 10, 30, 30);
+        ScreenApi.IgnoreOverlay(screen, baseline, new Drawing.Rectangle(-20, 10, 100, 70),
+            new Drawing.Rectangle(0, 20, 30, 30));
+        if (!ScreenApi.Png(baseline).SequenceEqual(ScreenApi.Png(screen)))
+            throw new InvalidOperationException("Overlay incorrectly detected as a page change");
+    }
+
     public MainWindow()
     {
         InitializeComponent();
         popup.Content = new ScrollViewer { Content = label, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = 340 };
-        popup.MouseLeftButtonDown += (_, e) => { if (e.LeftButton == MouseButtonState.Pressed) popup.DragMove(); };
+        output = new AnswerWindow(popup, label, () =>
+            timer.IsEnabled && !area.IsEmpty ? Forms.Screen.FromRectangle(area) :
+            Forms.Screen.FromHandle(new System.Windows.Interop.WindowInteropHelper(this).Handle));
         popup.Closing += (_, e) => { if (!finishing) { e.Cancel = true; popup.Hide(); } };
         Closed += (_, _) => { finishing = true; Stop(); popup.Close(); http.Dispose(); };
         timer.Tick += Tick;
@@ -123,6 +184,7 @@ public partial class MainWindow : Window
     void Invalidate()
     {
         revision.Next(); cancel.Cancel(); cancel.Dispose(); cancel = new();
+        cleanFrame?.Dispose(); cleanFrame = null;
         previous = sent = lastQuestion = ""; current = null; popup.Hide();
     }
     void Stop() { timer.Stop(); active = false; Invalidate(); }
@@ -150,28 +212,23 @@ public partial class MainWindow : Window
         {
             target = IntPtr.Zero; Fail("请选择同一练习窗口内的完整区域。"); return;
         }
-        MoveOutput();
         timer.Start(); Status.Text = "正在监测题区";
     }
-    void MoveOutput()
+    void CenterAnswer(object sender, RoutedEventArgs e)
     {
-        var dpi = VisualTreeHelper.GetDpi(this);
-        var screen = Forms.Screen.FromRectangle(area).WorkingArea;
-        double left = area.Right + 14;
-        if (left + 480 * dpi.DpiScaleX > screen.Right) left = area.Left - 490 * dpi.DpiScaleX;
-        double top = area.Top;
-        if (left < screen.Left) { left = screen.Left + 8; top = area.Bottom + 10; if (top + 140 > screen.Bottom) top = screen.Top + 8; }
-        popup.Left = left / dpi.DpiScaleX; popup.Top = top / dpi.DpiScaleY;
+        output.Center();
+        if (!popup.IsVisible && !timer.IsEnabled) Preview(sender, e);
+        Status.Text = "已恢复居中。按住答案文字或周围留白可拖动。";
     }
     void Fail(string message) { Stop(); WindowState = WindowState.Normal; Status.Text = message; }
-    bool Focused() => target != IntPtr.Zero && ScreenApi.GetForegroundWindow() == target && ScreenApi.Title(target) == title && ScreenApi.Position(target) == bounds && ScreenApi.Clear(area, target);
+    bool Focused() => target != IntPtr.Zero && ScreenApi.GetForegroundWindow() == target && ScreenApi.Title(target) == title && ScreenApi.Position(target) == bounds && ScreenApi.Clear(area, target, output.Handle);
     async void Tick(object? sender, EventArgs e)
     {
         try
         {
             // A drag or scroll can activate the answer window. Suspend capture
             // without hiding it until the user returns to the practice page.
-            if (popup.IsVisible && popup.IsActive) return;
+            if (output.Dragging || (popup.IsVisible && popup.IsActive)) return;
             if (!Focused())
             {
                 if (active) { Invalidate(); active = false; }
@@ -179,14 +236,23 @@ public partial class MainWindow : Window
             }
             active = true;
             using var bmp = ScreenApi.Grab(area);
+            // The default centre can be inside the question. During change
+            // detection only, ignore the pixels currently covered by our own
+            // window. A changed frame must be recaptured with it hidden.
+            bool showing = popup.IsVisible;
+            if (showing && cleanFrame != null)
+                ScreenApi.IgnoreOverlay(bmp, cleanFrame, area, output.Bounds);
             var png = ScreenApi.Png(bmp);
             var hash = Convert.ToHexString(SHA256.HashData(png));
             if (hash != previous)
             {
                 revision.Next(); cancel.Cancel(); cancel.Dispose(); cancel = new();
-                previous = hash; sent = ""; popup.Hide(); Status.Text = "等待题区稳定…"; return;
+                previous = showing ? "" : hash;
+                sent = ""; popup.Hide(); Status.Text = "等待题区稳定…"; return;
             }
-            if (reading || hash == sent) return;
+            if (showing || reading || hash == sent) return;
+            cleanFrame?.Dispose();
+            cleanFrame = (Drawing.Bitmap)bmp.Clone();
             sent = hash;
             var seq = revision.Current; var mode = Mode.SelectedIndex; var selected = Kind.SelectedIndex;
             Question? q = null;
@@ -247,7 +313,6 @@ public partial class MainWindow : Window
                 if (Convert.ToHexString(SHA256.HashData(ScreenApi.Png(b))) != previous) {sent=""; return;}
             }
             current = r;
-            if (!auto) { popup.Left = Left + 25; popup.Top = Top + 95; }
             Present();
             if (!revision.Accept(seq)) return;
             var copy = AnswerCopy.TryCopy(r, AutoCopyShort.IsChecked == true, WriteAnswer);
@@ -265,7 +330,7 @@ public partial class MainWindow : Window
     void Preview(object sender, RoutedEventArgs e)
     {
         Stop(); current = new Result(new Question("single", "中国的首都是哪里？", ["上海", "广州", "北京"]), ["北京"], "北京是中国的首都。", "显示预览");
-        popup.Left = Left + 30; popup.Top = Top + 105; Present();
+        Present();
     }
     void StyleChanged(object sender, RoutedEventArgs e) { if (ready && current != null && popup.IsVisible) Present(); }
     void Present()
@@ -277,6 +342,8 @@ public partial class MainWindow : Window
         popup.Background = new SolidColorBrush(Color.FromArgb((byte)(255 * OpacitySlider.Value / 100), 255, 255, 255));
         Status.Text = "答案来源 · " + current.source + "　拖动文字调整位置。";
         if (!popup.IsVisible) popup.Show();
+        popup.UpdateLayout();
+        output.Reposition();
     }
 }
 class Selector : Forms.Form

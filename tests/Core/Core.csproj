@@ -6,6 +6,7 @@
   <ItemGroup>
     <Compile Include="../../client/Question.cs" />
     <Compile Include="../../client/Revision.cs" />
+    <Compile Include="../../client/PopupPlacement.cs" />
     <Compile Include="../../client/AnswerCopy.cs" />
   </ItemGroup>
 </Project>

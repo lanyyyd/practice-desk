@@ -1,3 +1,4 @@
+using System.Drawing;
 using System;
 using Desk;
 static void Check(bool ok) { if(!ok)throw new Exception("Assertion failed"); }
@@ -38,3 +39,34 @@ Check(AnswerCopy.TryCopy(shortReply, true, _ => throw new System.Runtime.Interop
       AnswerCopy.Outcome.Unavailable);
 Check(writes == 3);
 Console.WriteLine("Client logic and short-answer copying OK");
+
+
+var position = new PopupPlacement();
+var display = new Rectangle(0, 0, 1920, 1080);
+var work = new Rectangle(0, 0, 1920, 1040);
+var small = new Size(100, 40);
+Check(position.Locate(display, work, small) == new Point(910, 520));
+Check(position.Locate(display, work, new Size(460, 340)) == new Point(730, 370));
+position.BeginDrag(new Point(930, 530), new Point(910, 520));
+Check(position.Dragging);
+position.DragTo(new Point(1740, 960), work, small);
+position.EndDrag();
+Check(!position.Dragging);
+for (int i = 0; i < 100; ++i)
+{
+    Check(position.Locate(display, work, small) == new Point(1720, 950));
+    Check(position.Locate(display, work, new Size(460, 340)) == new Point(1460, 700));
+}
+position.DragTo(Point.Empty, work, small);
+Check(position.Locate(display, work, small) == new Point(1720, 950));
+position.Reset();
+var leftScreen = new Rectangle(-2560, -280, 2560, 1440);
+Check(position.Locate(leftScreen, leftScreen, new Size(150, 60)) == new Point(-1355, 410));
+position.BeginDrag(new Point(-1350, 415), new Point(-1355, 410));
+position.DragTo(new Point(-2560, -280), leftScreen, small);
+position.EndDrag();
+Check(position.Pin == new Point(-2560, -280));
+Check(position.Locate(display, work, small) == new Point(0, 0));
+position.Reset();
+Check(position.Locate(display, work, small) == new Point(910, 520));
+Console.WriteLine("Popup centering, drag offsets, resize, monitor bounds and reset OK");

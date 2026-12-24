@@ -55,7 +55,10 @@
   <CheckBox x:Name="AutoCopyShort" IsChecked="True" Margin="0,6,0,9"
             Content="简答题自动复制答案正文到剪贴板"
             ToolTip="新答案将替换剪贴板原有内容。其他题型不复制。"/>
-  <Button Content="预览显示效果" Click="Preview"/>
+  <UniformGrid Columns="2">
+   <Button Content="预览显示效果" Click="Preview"/>
+   <Button Content="恢复居中" Click="CenterAnswer"/>
+  </UniformGrid>
  </StackPanel></Border>
  <Expander Header="手动粘贴题目" Expanded="Pause"><StackPanel Margin="3,10">
   <TextBlock Text="每个选项单独一行，使用 A. 北京 这样的格式。"/>

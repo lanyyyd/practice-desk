@@ -41,7 +41,10 @@ jobs:
         shell: pwsh
         run: |
           $process = Start-Process ./dist/PracticeDesk/PracticeDesk.exe -ArgumentList '--smoke' -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "Client self-check failed" }
+          if ($process.ExitCode -ne 0) {
+            if (Test-Path smoke-error.txt) { Get-Content smoke-error.txt }
+            throw "Client self-check failed ($($process.ExitCode))"
+          }
           Copy-Item docs/CLIENT.md,NOTICE.md ./dist/PracticeDesk/
           Compress-Archive -Path dist/PracticeDesk -DestinationPath PracticeDesk-win-x64.zip
           git archive --format=zip -o PracticeDesk-server.zip HEAD server docs README.md VERSION

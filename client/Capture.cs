@@ -23,13 +23,26 @@ static class Capture
     public static Bounds Position(IntPtr h) { GetWindowRect(h, out var rect); return rect; }
     public static string Title(IntPtr h) { var b = new StringBuilder(768); GetWindowText(h, b, b.Capacity); return b.ToString(); }
     public static IntPtr At(int x, int y) => GetAncestor(WindowFromPoint(new Point(x, y)), 2);
-    public static bool Clear(Rectangle r, IntPtr h)
+    public static bool Clear(Rectangle r, IntPtr h, IntPtr overlay = default)
     {
         foreach (int x in new[] { r.Left + 1, r.Left + r.Width / 2, r.Right - 2 })
             foreach (int y in new[] { r.Top + 1, r.Top + r.Height / 2, r.Bottom - 2 })
-                if (At(x, y) != h) return false;
+            {
+                IntPtr owner = At(x, y);
+                if (owner != h && (overlay == IntPtr.Zero || owner != overlay)) return false;
+            }
         return true;
     }
+    public static void IgnoreOverlay(Bitmap frame, Bitmap clean, Rectangle area, Rectangle overlay)
+    {
+        var covered = Rectangle.Intersect(area, overlay);
+        if (covered.Width <= 0 || covered.Height <= 0) return;
+        covered.Offset(-area.X, -area.Y);
+        using var graphics = Graphics.FromImage(frame);
+        graphics.SetClip(covered);
+        graphics.DrawImageUnscaled(clean, 0, 0);
+    }
+
     public static Bitmap Grab(Rectangle r)
     {
         Bitmap b = new(r.Width, r.Height, PixelFormat.Format32bppRgb);
