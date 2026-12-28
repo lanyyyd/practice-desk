@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 from fastapi import FastAPI, Depends, Request, HTTPException, Header
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ConfigDict, Field
@@ -323,7 +323,50 @@ def finished(k, t):
         t.exception()
 
 
+def bank_response(hit, ai=None):
+    out = dict(
+        question=hit.question,
+        source="题库",
+        options_from_bank=hit.options_from_bank,
+        **hit.result,
+    )
+    if ai:
+        out.update(
+            ai_answers=ai["answers"],
+            ai_explanation=ai.get("explanation", ""),
+            answers_match=same_answer(hit.question, out["answers"], ai["answers"]),
+        )
+    return out
+
+
+async def review_stream(hit, task, u, bank):
+    # Only the desktop client requests two newline-delimited JSON messages.
+    # Keep one OCR pass and the same shared solver task as ordinary requests.
+    def line(data):
+        return (
+            json.dumps(data, default=lambda q: q.model_dump(), ensure_ascii=False)
+            + "\n"
+        )
+
+    yield line(dict(bank_response(hit), review_pending=True))
+    try:
+        result, _ = await asyncio.shield(task)
+        ai = project(hit.question, result)
+    except (ValueError, HTTPException, TimeoutError):
+        event(u["name"], bank, "AI 复核失败")
+        ai = None
+    try:
+        await user("Bearer " + u["token"])
+        if not enabled(bank):
+            raise HTTPException(403, "题库已停用")
+    except HTTPException as exc:
+        yield line({"detail": exc.detail})
+        return
+    yield line(bank_response(hit, ai))
+
+
 class Query(BaseModel):
+    progressive: bool = False
     bank: int
     question: Question | StemQuery | None = None
     image: str | None = Field(None, max_length=5800000)
@@ -361,6 +404,16 @@ async def resolve(d: Query, u=Depends(user)):
             else:
                 t = jobs[k] = asyncio.create_task(work(bank, target, name, bool(hit)))
                 t.add_done_callback(lambda t: finished(k, t))
+            if d.progressive and hit:
+                await user("Bearer " + u["token"])
+                if not enabled(bank):
+                    raise HTTPException(403, "题库已停用")
+                event(name, bank, source, (time.monotonic() - start) * 1000)
+                return StreamingResponse(
+                    review_stream(hit, jobs[k], u, bank),
+                    media_type="application/x-ndjson",
+                    headers={"X-Accel-Buffering": "no"},
+                )
             try:
                 result, imported = await asyncio.shield(jobs[k])
                 if not hit and imported:
@@ -376,17 +429,10 @@ async def resolve(d: Query, u=Depends(user)):
         await user("Bearer " + u["token"])
         if not enabled(bank):
             raise HTTPException(403, "题库已停用")
-        out = dict(hit.result if hit else ai)
-        if hit:
-            out["options_from_bank"] = hit.options_from_bank
-            if ai:
-                out.update(
-                    ai_answers=ai["answers"],
-                    ai_explanation=ai.get("explanation", ""),
-                    answers_match=same_answer(target, out["answers"], ai["answers"]),
-                )
         event(name, bank, source, (time.monotonic() - start) * 1000)
-        return dict(question=target, source=source, **out)
+        if hit:
+            return bank_response(hit, ai)
+        return dict(question=target, source=source, **ai)
     except AmbiguousStem as e:
         event(name, bank, "失败")
         raise HTTPException(422, str(e)) from None

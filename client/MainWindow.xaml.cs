@@ -3,7 +3,6 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
-using System.Net.Http.Json;
 using System.Text.Json;
 using System.Threading.Tasks;
 using System.Windows;
@@ -133,6 +132,44 @@ public partial class MainWindow : Window
         screen.SetPixel(99, 69, Drawing.Color.White);
         if (ScreenApi.SameExceptTint(baseline, screen))
             throw new InvalidOperationException("Contrasting content change was lost");
+        // Send an image through the HTTP reader and the real WPF presentation
+        // code, with a deterministic local handler on the Windows runner.
+        Stop();
+        Bank.ItemsSource = new[] { new BankItem(1, "测试") };
+        Bank.SelectedIndex = 0;
+        View.SelectedIndex = 1;
+        using var testClient = new HttpClient(new SmokeAnswerHandler()) { BaseAddress = new Uri("http://localhost/") };
+        var original = http;
+        http = testClient;
+        try
+        {
+            var test = Resolve(null, Convert.ToBase64String(ScreenApi.Png(baseline)), revision.Current, false);
+            var until = Environment.TickCount64 + 10000;
+            while (!test.IsCompleted && Environment.TickCount64 < until) Flush();
+            if (!test.IsCompleted) throw new TimeoutException("Image result test timed out");
+            test.GetAwaiter().GetResult();
+            Flush();
+            if (!popup.IsVisible || label.Text != "题库答案：B 北京\nAI答案：A 广州")
+                throw new InvalidOperationException("Image result did not reach popup. " + Status.Text);
+        }
+        finally { http = original; }
+    }
+
+    sealed class SmokeAnswerHandler : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            if (request.Content?.Headers.ContentLength is not > 0) throw new InvalidDataException("Missing Content-Length");
+            using var body = JsonDocument.Parse(await request.Content.ReadAsStringAsync(token));
+            if (!body.RootElement.GetProperty("progressive").GetBoolean() ||
+                string.IsNullOrEmpty(body.RootElement.GetProperty("image").GetString()))
+                throw new InvalidDataException("Expected image request");
+            var first = new Result(new Question("single", "测试题", ["广州", "北京"]),
+                ["北京"], "", "题库", review_pending: true);
+            var last = first with { ai_answers = ["广州"], answers_match = false, review_pending = false };
+            var data = JsonSerializer.Serialize(first) + "\n" + JsonSerializer.Serialize(last) + "\n";
+            return new HttpResponseMessage { Content = new StringContent(data, System.Text.Encoding.UTF8, "application/x-ndjson") };
+        }
     }
 
     public MainWindow()
@@ -152,13 +189,9 @@ public partial class MainWindow : Window
     }
     static async Task<T> Request<T>(HttpClient client, string path, object? body = null, CancellationToken token = default)
     {
-        using var r = body == null ? await client.GetAsync(path, token) : await client.PostAsJsonAsync(path, body, token);
+        using var r = body == null ? await client.GetAsync(path, token) : await client.PostAsync(path, AnswerFeed.Json(body), token);
+        await AnswerFeed.CheckResponse(r, token);
         var json = await r.Content.ReadAsStringAsync(token);
-        if (!r.IsSuccessStatusCode)
-        {
-            if (json.StartsWith("{") && JsonDocument.Parse(json).RootElement.TryGetProperty("detail", out var d)) throw new Exception(d.ToString());
-            throw new Exception("服务器返回 " + (int)r.StatusCode);
-        }
         return JsonSerializer.Deserialize<T>(json) ?? throw new Exception("服务器未返回数据");
     }
     async void SignIn(object sender, RoutedEventArgs e)
@@ -184,7 +217,7 @@ public partial class MainWindow : Window
     {
         Stop(); target = IntPtr.Zero; Manual.Clear();
         var old = http; Session.Visibility = Exit.Visibility = Visibility.Collapsed; LoginPanel.Visibility = Visibility.Visible;
-        Status.Text = "已退出。"; try { await old.PostAsJsonAsync("api/logout", new { }); } catch { } finally { old.Dispose(); }
+        Status.Text = "已退出。"; try { await old.PostAsync("api/logout", AnswerFeed.Json(new { })); } catch { } finally { old.Dispose(); }
     }
     void Demo(object sender, RoutedEventArgs e)
     {
@@ -230,7 +263,13 @@ public partial class MainWindow : Window
         if (!popup.IsVisible && !timer.IsEnabled) Preview(sender, e);
         Status.Text = "已恢复居中。按住答案文字或周围留白可拖动。";
     }
-    void Fail(string message) { Stop(); WindowState = WindowState.Normal; Status.Text = message; }
+    void Fail(string message)
+    {
+        Stop();
+        WindowState = WindowState.Normal;
+        Status.Text = message;
+        Activate();
+    }
     bool BoundWindowActive() => target != IntPtr.Zero && ScreenApi.GetForegroundWindow() == target &&
         ScreenApi.Title(target) == title && ScreenApi.Position(target) == bounds;
     bool Focused() => BoundWindowActive() && ScreenApi.Clear(area, target, output.Handle);
@@ -245,7 +284,11 @@ public partial class MainWindow : Window
             {
                 // A temporary tooltip can cover a sample point. Never capture
                 // through it; keep the answer only on the same bound page.
-                if (popup.IsVisible && visibility.Protected(Environment.TickCount64) && BoundWindowActive()) return;
+                if (BoundWindowActive())
+                {
+                    if (popup.IsVisible && visibility.Protected(Environment.TickCount64)) return;
+                    if (!popup.IsVisible && sent.Length > 0 && !visibility.RequestObsolete(true, Environment.TickCount64)) return;
+                }
                 if (active) { Invalidate(); active = false; }
                 Status.Text = "暂停读取。请返回原网页，若标题或位置改变请重新框选。"; return;
             }
@@ -265,6 +308,8 @@ public partial class MainWindow : Window
             if (changed && cleanFrame != null && sent == previous && sent.Length > 0 &&
                 ScreenApi.SameExceptTint(cleanFrame, bmp)) changed = false;
             if (showing && !visibility.ShouldRefresh(changed, Environment.TickCount64)) return;
+            if (!showing && sent.Length > 0 && !visibility.RequestObsolete(changed, Environment.TickCount64))
+                return;
             if (changed)
             {
                 revision.Next(); cancel.Cancel(); cancel.Dispose(); cancel = new();
@@ -277,6 +322,7 @@ public partial class MainWindow : Window
             cleanFrame?.Dispose();
             cleanFrame = (Drawing.Bitmap)bmp.Clone();
             sent = hash;
+            visibility.BeginRequest();
             var seq = revision.Current; var mode = Mode.SelectedIndex; var selected = Kind.SelectedIndex;
             Question? q = null;
             if (mode != 2)
@@ -309,7 +355,7 @@ public partial class MainWindow : Window
             if(!revision.Accept(seq)) return;
             if(!Focused()) {sent=""; return;}
             var id = q == null ? hash : JsonSerializer.Serialize(q);
-            if (id == lastQuestion && current != null) { Present(); return; }
+            if (id == lastQuestion && current is { review_pending: false }) { Present(); return; }
             lastQuestion = id; current = null;
             await Resolve(q, q == null ? Convert.ToBase64String(png) : null, seq, true);
         }
@@ -324,29 +370,68 @@ public partial class MainWindow : Window
     async Task Resolve(Question? question, string? image, long seq, bool auto)
     {
         if (Bank.SelectedItem is not BankItem item) { Status.Text = "请先选择科目"; return; }
-        Status.Text = "查询中…";
+        Status.Text = image == null ? "查询中…" : "正在识别截图并查询答案…";
+        var token = cancel.Token;
+        bool displayed = false;
+        var copy = AnswerCopy.Outcome.Skipped;
         try
         {
-            var r = await Request<Result>(http, "api/resolve", new { bank = item.id, question, image }, cancel.Token);
-            if (!revision.Accept(seq)) return;
-            if (auto)
+            await foreach (var r in AnswerFeed.Read(http, item.id, question, image, token))
             {
-                if (!Focused()) { sent=""; return; }
-                using var b = ScreenApi.Grab(area);
-                if (Convert.ToHexString(SHA256.HashData(ScreenApi.Png(b))) != previous &&
-                    (cleanFrame == null || !ScreenApi.SameExceptTint(cleanFrame, b))) {sent=""; return;}
+                if (!revision.Accept(seq)) return;
+                if (auto && !await CanShow(seq, token)) return;
+                if (!revision.Accept(seq)) return;
+                current = r;
+                Present();
+                if (!revision.Accept(seq)) return;
+                if (!displayed)
+                    copy = AnswerCopy.TryCopy(r, AutoCopyShort.IsChecked == true, WriteAnswer);
+                if (copy == AnswerCopy.Outcome.Copied)
+                    Status.Text = r.Disagrees ? "两份答案不同，已复制题库中的简答题正文。" : "简答题答案已复制到剪贴板，可按 Ctrl+V 粘贴。";
+                else if (copy == AnswerCopy.Outcome.Unavailable)
+                    Status.Text = "剪贴板不可用，答案仍在悬浮窗中。可稍后重新查询。";
+                displayed = true;
             }
-            current = r;
-            Present();
-            if (!revision.Accept(seq)) return;
-            var copy = AnswerCopy.TryCopy(r, AutoCopyShort.IsChecked == true, WriteAnswer);
-            if (copy == AnswerCopy.Outcome.Copied)
-                Status.Text = r.Disagrees ? "两份答案不同，已复制题库中的简答题正文。" : "简答题答案已复制到剪贴板，可按 Ctrl+V 粘贴。";
-            else if (copy == AnswerCopy.Outcome.Unavailable)
-                Status.Text = "剪贴板不可用，答案仍在悬浮窗中。可稍后重新查询。";
         }
-        catch (Exception ex) { if (revision.Accept(seq)) Fail(ex is OperationCanceledException ? "连接超时" : ex.Message); }
+        catch (Exception ex)
+        {
+            if (!revision.Accept(seq)) return;
+            if (displayed && ex is IOException or HttpRequestException or OperationCanceledException or JsonException)
+            {
+                if (current != null) current = current with { review_pending = false };
+                Status.Text = "AI 复核中断，保留题库答案。";
+                return;
+            }
+            Fail(ex is OperationCanceledException ? "连接超时" : ex.Message);
+        }
     }
+
+    async Task<bool> CanShow(long seq, CancellationToken token)
+    {
+        // A response may arrive during a transient hover or cursor blink.
+        // Wait for the original frame, without submitting the screenshot again.
+        for (int attempt = 0; attempt <= 8; attempt++)
+        {
+            if (!revision.Accept(seq)) return false;
+            while (popup.IsVisible && (output.Dragging || popup.IsActive))
+                await Task.Delay(160, token);
+            if (!BoundWindowActive()) break;
+            if (Focused() && cleanFrame != null)
+            {
+                using var frame = ScreenApi.Grab(area);
+                if (popup.IsVisible) ScreenApi.IgnoreOverlay(frame, cleanFrame, area, output.Bounds);
+                if (ScreenApi.SameExceptTint(cleanFrame, frame)) return true;
+            }
+            if (attempt < 8) await Task.Delay(160, token);
+        }
+        if (revision.Accept(seq) && !popup.IsVisible)
+        {
+            sent = "";
+            Status.Text = "题区已变化，等待重新识别。";
+        }
+        return false;
+    }
+
     static void WriteAnswer(string text)
     {
         Clipboard.SetText(text, TextDataFormat.UnicodeText);
@@ -364,7 +449,7 @@ public partial class MainWindow : Window
         label.FontSize = Size.Value;
         label.Foreground = Ink.SelectedIndex switch { 1 => Brushes.White, 2 => Brushes.RoyalBlue, _ => Brushes.Black };
         popup.Background = new SolidColorBrush(Color.FromArgb((byte)(255 * OpacitySlider.Value / 100), 255, 255, 255));
-        string source = current.Disagrees ? "题库与 AI 不同" : current.answers_match == true ? "题库与 AI 一致" : current.source;
+        string source = current.review_pending ? "题库 · AI 复核中" : current.Disagrees ? "题库与 AI 不同" : current.answers_match == true ? "题库与 AI 一致" : current.source;
         Status.Text = "答案来源 · " + source + (current.options_from_bank ? "　字母按题库顺序，请核对选项文字。" : "　拖动文字调整位置。");
         bool opening = !popup.IsVisible;
         if (opening) popup.Show();

@@ -665,3 +665,58 @@ def test_ai_letter_comparison_uses_the_model_input_order(client, monkeypatch):
     multi = client.get("/api/demo").json()[1]
     data = client.post("/api/resolve", json=dict(bank=1, question=multi)).json()
     assert data["answers_match"] and data["ai_answers"] == ["上海", "北京"]
+
+
+@pytest.mark.parametrize("review", ["广州", "北京", None])
+def test_progressive_image_answers(client, monkeypatch, review):
+    import json
+
+    calls = []
+
+    async def fake(config, prompt, content):
+        if isinstance(content, list):
+            calls.append("image")
+            return dict(type="stem", stem="中国的首都", options=[], complete=False)
+        calls.append("solve")
+        assert "answers" not in json.loads(content)
+        if review is None:
+            raise app.HTTPException(504, "模拟超时")
+        return dict(answers=[review])
+
+    monkeypatch.setattr(model, "invoke", fake)
+    monkeypatch.setitem(app.config, "key", "test")
+    monkeypatch.setitem(app.config, "vision", True)
+    b = io.BytesIO()
+    Image.new("RGB", (120, 80), "white").save(b, "PNG")
+    data = dict(bank=1, progressive=True, image=base64.b64encode(b.getvalue()).decode())
+    r = client.post("/api/resolve", json=data)
+    assert r.headers["content-type"].startswith("application/x-ndjson")
+    assert r.headers["x-accel-buffering"] == "no"
+    first, last = map(json.loads, r.text.splitlines())
+    assert first["review_pending"] and "ai_answers" not in first
+    assert first["answers"] == last["answers"] == ["北京"]
+    assert first["options_from_bank"] and first["question"] == last["question"]
+    assert not last.get("review_pending")
+    if review is None:
+        assert "ai_answers" not in last
+    else:
+        assert last["answers_match"] == (review == "北京")
+        assert last["ai_answers"] == [review]
+    assert calls == ["image", "solve"]
+
+
+def test_progressive_no_bank_answer_keeps_single_response(client, monkeypatch):
+    async def answer(c, q):
+        return dict(answers=["甲"], explanation="")
+
+    monkeypatch.setattr(model, "solve", answer)
+    monkeypatch.setitem(app.config, "key", "test")
+    data = dict(
+        bank=1,
+        progressive=True,
+        question=dict(type="single", stem="全新例题", options=["甲", "乙"]),
+    )
+    r = client.post("/api/resolve", json=data)
+    assert r.json()["answers"] == ["甲"] and r.json()["source"] == "AI"
+    data["question"] = dict(type="stem", stem="不存在的片段")
+    assert client.post("/api/resolve", json=data).status_code == 422

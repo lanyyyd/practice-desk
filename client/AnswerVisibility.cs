@@ -2,13 +2,25 @@ using System;
 
 namespace Desk;
 
-// Only gates automatic refresh of a displayed answer. Explicit pause, sign-out
+// Filter transient frame changes both before and after display. Pause, sign-out
 // and switching away from the bound window must still take effect immediately.
 internal sealed class AnswerVisibility
 {
     const long MinimumMs = 2000;
     long shownAt;
     bool changedLastFrame;
+
+    long? differentSince;
+    public void BeginRequest() => differentSince = null;
+
+    // While waiting for OCR or an answer, a tooltip or a blinking caret can
+    // change several samples. Never display on the changed frame itself.
+    public bool RequestObsolete(bool changed, long now)
+    {
+        if (!changed) { differentSince = null; return false; }
+        differentSince ??= now;
+        return now - differentSince.Value >= 1200;
+    }
 
     public void Shown(long now)
     {

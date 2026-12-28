@@ -126,3 +126,14 @@ var oldServer = System.Text.Json.JsonSerializer.Deserialize<Result>("""
     """)!;
 Check(oldServer.Render(1) == "旧版答案");
 Console.WriteLine("Partial queries and bank / independent AI rendering in all views OK");
+
+visibility.BeginRequest();
+Check(!visibility.RequestObsolete(true, 1000));
+Check(!visibility.RequestObsolete(true, 1800));
+Check(!visibility.RequestObsolete(false, 2000)); // blink ended before the response
+Check(!visibility.RequestObsolete(true, 2200));
+Check(!visibility.RequestObsolete(true, 3000));
+Check(visibility.RequestObsolete(true, 3400)); // sustained page change
+visibility.BeginRequest();
+Check(!visibility.RequestObsolete(true, 3600));
+Console.WriteLine("Pending answer survives transient changes and expires on a page turn");

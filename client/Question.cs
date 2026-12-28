@@ -65,7 +65,7 @@ public record Question(string type, string stem, string[] options, int blanks = 
 }
 public record Result(Question question, string[] answers, string explanation, string source,
     string[]? ai_answers = null, string? ai_explanation = null, bool? answers_match = null,
-    bool options_from_bank = false)
+    bool options_from_bank = false, bool review_pending = false)
 {
     public bool Disagrees => ai_answers is { Length: > 0 } && answers_match == false;
 
