@@ -1,12 +1,19 @@
 # 开发和验证
 
 - server/app.py 提供 FastAPI 路由、SQLite 初始化、权限和任务合并。数据目录只存在于服务器。题目、答案、账号、活动日志和模型设置持久化。密钥使用 Fernet 加密，主密钥为数据目录中的 key。会话 8 小时有效，保存在服务端进程内。
-- server/questions.py 提供题型校验、提示词、规范化与答案重排。所有选项按当前页面顺序构成字符串数组。题目指纹包含题型、题干、空数与选项集合，顺序敏感题保留原序。相似匹配只放宽排版差异，并且要求题干序列相似度至少 0.98。不会用语义近似直接复用。
+- server/questions.py 提供题型校验、提示词、规范化与答案重排。所有选项按当前页面顺序构成字符串数组。题目指纹包含题型、题干、空数与选项集合，顺序敏感题保留原序。仅查询可使用 StemQuery，导入仍需完整题面。
+- server/matching.py 在指纹未命中时遍历所选科目。比较规范化后的完整题干、连续子串与少量识别误差。片段至少保留 4 个有效字符，其中至少 2 个在套话以外。优先完整、覆盖更高的匹配，保护数值、符号和否定词。候选同分且答案或选项不同会提示补充题面。
 - server/model.py 支持 OpenAI 兼容 Chat Completions 和图片 data URL。识图与解题分开调用，识图仅转录题面。图片在内存重新编码，无持久截图。自有服务不会控制外部供应商的保存策略。
 - server/static 为原生 HTML、CSS、JavaScript，无打包依赖。管理接口仅对 admin 开放。脚本通过 Bearer 令牌访问，不将令牌写入本地存储。
 - client 为 .NET 10 WPF，使用 WinForms 框选、Windows UI Automation 和 ONNX Runtime。题区内容变化会立即使之前的结果失效，两帧相同再读取，回显前再次检查画面、窗口和版本。首次登录后使用服务端返回的题库 ID。
-- POST /api/login 接收 name、password。GET /api/banks 列出可用科目。POST /api/resolve 接收 bank 与 question 或 image，后两者二选一。question 字段为 type、stem、options、blanks、complete。image 为 PNG 或 JPEG 的 Base64 字符串。返回 question、answers、source、explanation。HTTP 请求直接等待共享任务，无需单独轮询。
+- POST /api/login 接收 name、password。GET /api/banks 列出可用科目。POST /api/resolve 接收 bank 与 question 或 image，后两者二选一。question 字段为 type、stem、options、blanks、complete。image 为 PNG 或 JPEG 的 Base64 字符串。HTTP 请求直接等待共享任务，无需单独轮询。
 - 账号注册、停用和密码修改使用 /api/users。题库编辑、检索和下架分别为 /api/bank、/api/questions 和 /api/remove/{id}。/api/config 保存配置。/api/test/text 和 /api/test/vision 测试真实提供商。
+
+## 查询入参和答案比较
+
+可向 `POST /api/resolve` 发送 `{"bank":1,"question":{"type":"stem","stem":"中国的首都"}}`。省略 type 或使用无选项的 single、multi 也支持片段查询。查询片段未命中时返回 422，不直接将片段发给模型或保存为新题。完整题目未命中仍可按原流程解题和入库。
+
+响应继续提供 question、answers、source 和 explanation，命中时是题库内容。若 options_from_bank 为 true，返回的选项为题库顺序。配置模型后，服务端只发送完整题面供 AI 复核。成功时增加 ai_answers、ai_explanation 和 answers_match。复核不会写入或纠正题库。选择题先按选项原文映射到页面顺序，判断题统一真值，填空按空位逐项比对，简答仅忽略排版与句末标点的部分差异。没有有效的复核结果时不返回这些 AI 字段。
 
 ## 本地测试和构建
 
@@ -31,7 +38,10 @@ python tests/Ocr/samples.py dist/samples
 dotnet run --project tests/Ocr -c Release -- dist/samples
 python tests/Ocr/samples.py dist/holdout --holdout
 dotnet run --project tests/Ocr -c Release -- dist/holdout
+python -m tests.Ocr.fragments
 ~~~
+
+最后一条命令渲染 40 张题干截图，覆盖 15、18、20、24 像素字号、有无题型、完整题面及换序选项。它调用客户端 OCR 和解析器，用临时数据库验证 /api/resolve 返回的原题、答案和选项顺序。未调用外部模型。
 
 测试直接运行客户端的 C# OCR 引擎和题目解析器。核对题型、题干、每个选项及顺序，只统一中英文问号和填空标记。只要有一道未匹配，命令就返回非零。v0.1.3 在 Linux Chromium 131 环境下用 15、18、20 像素三种版式，开发样本 20 题共 60 张全部匹配，另 10 题共 30 张独立样本匹配 29 张。“旧报纸”曾被多识别出一个 I。此结果不等于实际网站准确率，系统字体和缩放也会影响结果。
 

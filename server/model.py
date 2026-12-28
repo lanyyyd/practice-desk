@@ -1,9 +1,9 @@
-import base64, io, json, re, ipaddress, socket, asyncio
+import base64, io, json, re, ipaddress, socket, asyncio, unicodedata
 from urllib.parse import urlsplit
 import httpx
 from PIL import Image
 from fastapi import HTTPException
-from .questions import Question, EXTRACT, SOLVE, validate
+from .questions import Question, StemQuery, EXTRACT, SOLVE, typography, validate
 
 
 def check_url(url):
@@ -92,10 +92,43 @@ async def extract(c, image):
             },
         ],
     )
+    if (
+        isinstance(value, dict)
+        and value.get("type") in ("stem", "single", "multi")
+        and not value.get("options")
+    ):
+        return StemQuery.model_validate(value)
     if not isinstance(value, dict) or value.get("complete") is not True:
         raise HTTPException(422, "识图结果不完整，请重新框选")
     return Question.model_validate(value)
 
 
+def option_answer(q, value):
+    """Only AI responses may use an unambiguous letter instead of the full text."""
+    if not isinstance(value, str) or value.strip() in q.options:
+        return value
+    labeled = re.fullmatch(
+        r"([A-La-l])(?:(?:[.、:)]\s*|\s+)(.*))?",
+        unicodedata.normalize("NFKC", value.strip()),
+    )
+    if not labeled:
+        return value
+    index = ord(labeled[1].upper()) - ord("A")
+    if index >= len(q.options):
+        return value
+    text = (labeled[2] or "").strip()
+    expected = q.options[index]
+    if text and typography(text) != typography(unicodedata.normalize("NFKC", expected)):
+        return value
+    return expected
+
+
 async def solve(c, q):
-    return validate(q, await invoke(c, c.get("solve") or SOLVE, q.model_dump_json()))
+    result = await invoke(c, c.get("solve") or SOLVE, q.model_dump_json())
+    if (
+        q.options
+        and isinstance(result, dict)
+        and isinstance(result.get("answers"), list)
+    ):
+        result = {**result, "answers": [option_answer(q, a) for a in result["answers"]]}
+    return validate(q, result)

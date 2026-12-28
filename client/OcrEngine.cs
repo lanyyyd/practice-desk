@@ -156,6 +156,19 @@ internal sealed class OcrEngine : IDisposable
                 if (other.score > best.score && other.text.Length >= best.text.Length * .85)
                     best = other;
             }
+            else if (best.minimum < .80 && best.text.Length >= 5)
+            {
+                // A single doubtful glyph can hide behind a high line average.
+                // Change the reading only when two narrower crops agree.
+                var other = Recognize(Prepare(pixels, width * 4, box, size * 8 / 10, 48, false));
+                if (other.text != best.text && other.text.Length >= best.text.Length - 1 &&
+                    other.minimum > .90 && other.score > best.score + .02)
+                {
+                    var check = Recognize(Prepare(pixels, width * 4, box, size * 7 / 10, 48, false));
+                    if (check.text == other.text && check.score > best.score)
+                        best = other;
+                }
+            }
             if (best.score < .75 || best.text.Length == 0)
                 throw new FormatException("OCR 可信度较低，请放大网页或改用 AI 识图");
             lines.Add(best.text);
@@ -163,14 +176,14 @@ internal sealed class OcrEngine : IDisposable
         return string.Join("\n", lines);
     }
 
-    (string text, double score) Recognize(DenseTensor<float> input)
+    (string text, double score, double minimum) Recognize(DenseTensor<float> input)
     {
         using var result = Run(reader, input);
         var probs = result.First().AsTensor<float>();
         var values = ((DenseTensor<float>)probs).Buffer.Span;
         var output = new StringBuilder();
         int prev = 0, count = 0;
-        double confidence = 0;
+        double confidence = 0, minimum = 1;
         for (int t = 0; t < probs.Dimensions[1]; t++)
         {
             var row = values.Slice(t * alphabet.Length, alphabet.Length);
@@ -179,9 +192,10 @@ internal sealed class OcrEngine : IDisposable
             if (best > 0 && best != prev)
             {
                 output.Append(alphabet[best]); confidence += row[best]; count++;
+                minimum = Math.Min(minimum, row[best]);
             }
             prev = best;
         }
-        return (output.ToString().Trim(), confidence / Math.Max(1, count));
+        return (output.ToString().Trim(), confidence / Math.Max(1, count), minimum);
     }
 }

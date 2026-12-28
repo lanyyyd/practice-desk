@@ -1,3 +1,4 @@
+#nullable enable
 using System;
 using System.Text.RegularExpressions;
 using System.Linq;
@@ -24,6 +25,11 @@ public record Question(string type, string stem, string[] options, int blanks = 
         string kind = Kinds[selected];
         string stem = "";
         var opts = new List<string>();
+        // Text copied from some pages puts the whole exercise on one line.
+        // Require both A and B markers before introducing line breaks.
+        if (Regex.IsMatch(text, @"(?:^|\s|[。？?])[AＡ][.．、:：)）]") &&
+            Regex.IsMatch(text, @"\s[BＢ][.．、:：)）]"))
+            text = Regex.Replace(text, @"(?:[ \t]+|(?<=[。？?]))(?=[A-LＡ-Ｌ][.．、:：)）])", "\n");
         foreach (string raw in text.Replace("\r", "").Split('\n'))
         {
             string s = Regex.Replace(raw.Trim(), @"^[☑☐○●◯□√✓◎■◇]\s*", "").Trim();
@@ -48,26 +54,45 @@ public record Question(string type, string stem, string[] options, int blanks = 
             else if (kind == "judge" && s is "正确" or "错误" or "对" or "错") opts.Add(s);
             else if (!Regex.IsMatch(s, @"^[（(]?\d+(\.\d+)?\s*分[）)]?$")) stem += s;
         }
-        if (kind == "") kind = opts.Count >= 2 ? "single" : stem.Contains("__") ? "blank" : "";
-        if (kind == "" || stem.Length < 2 || (kind is "single" or "multi" && opts.Count < 2) || opts.Distinct().Count() != opts.Count || opts.Count > 12 ||
-         (kind is "short" or "blank" && opts.Count > 0) || (kind == "judge" && opts.Count == 1))
+        // A clean fragment can be looked up without inventing options. One
+        // visible option still indicates an incomplete or broken option list.
+        if (kind == "") kind = opts.Count >= 2 ? "single" : stem.Contains("__") ? "blank" : "stem";
+        if (stem.Length < 2 || opts.Count == 1 || opts.Distinct().Count() != opts.Count || opts.Count > 12 ||
+         (kind is "short" or "blank" && opts.Count > 0))
             throw new FormatException("未识别到完整题目，请调整框选范围、指定题型或使用 AI 识图");
         return new(kind, stem, opts.ToArray());
     }
 }
-public record Result(Question question, string[] answers, string explanation, string source)
+public record Result(Question question, string[] answers, string explanation, string source,
+    string[]? ai_answers = null, string? ai_explanation = null, bool? answers_match = null,
+    bool options_from_bank = false)
 {
-    public string Render(int view)
+    public bool Disagrees => ai_answers is { Length: > 0 } && answers_match == false;
+
+    string Format(string[] values, int view)
     {
         var q = question;
-        string[] parts = answers.Select((a, i) =>
+        string[] parts = values.Select((a, i) =>
         {
-            if (q.options.Length == 0) return answers.Length > 1 ? $"{i + 1}. {a}" : a;
+            if (q.options.Length == 0) return values.Length > 1 ? $"{i + 1}. {a}" : a;
             int at = Array.IndexOf(q.options, a);
             if (at < 0) throw new FormatException("选项无法对应，请重新识别");
-            return ((char)('A' + at)).ToString() + (view == 0 ? "" : " " + a);
+            // Without page options a bare bank letter can refer to the wrong item.
+            return ((char)('A' + at)).ToString() + (view == 0 && !options_from_bank ? "" : " " + a);
         }).ToArray();
-        string text = string.Join(view == 0 ? "、" : "\n", parts);
-        return view switch { 2 => text + "\n" + explanation + "\n来源 · " + source, 3 => q.stem + "\n" + text, _ => text };
+        return string.Join(view == 0 ? "、" : "\n", parts);
+    }
+
+    public string Render(int view)
+    {
+        string Detail(string? value) => view == 2 && !string.IsNullOrWhiteSpace(value) ? "\n" + value : "";
+        string text = Format(answers, view);
+        if (Disagrees)
+            text = "题库答案：" + text + Detail(explanation) +
+                "\nAI答案：" + Format(ai_answers!, view) + Detail(ai_explanation);
+        else if (view == 2)
+            text += Detail(string.IsNullOrWhiteSpace(explanation) ? ai_explanation : explanation) +
+                "\n来源 · " + (answers_match == true ? "题库与 AI 一致" : source);
+        return view == 3 ? question.stem + "\n" + text : text;
     }
 }

@@ -379,9 +379,18 @@ function practice() {
   $("body").innerHTML =
     '<p><a href="/static/demo.html" target="_blank">打开模拟练习页 ↗</a></p><article><form id="try"><div class="row"><select id="bank">' +
     opts(state.banks.filter((b) => b.enabled !== 0)) +
-    '</select><select id="kind"><option value="single">单选题</option><option value="multi">多选题</option><option value="judge">判断题</option><option value="blank">填空题</option><option value="short">简答题</option></select></div><label>题干<input id="stem" required value="中国的首都是哪里？"></label><label id="choices">选项，每行一个<textarea id="options">上海\n广州\n北京\n深圳</textarea></label><button class="primary">查询答案</button></form><div id="answer" class="answer"></div></article>';
+    '</select><select id="kind"><option value="single">单选题</option><option value="stem">只查题干</option><option value="multi">多选题</option><option value="judge">判断题</option><option value="blank">填空题</option><option value="short">简答题</option></select></div><label>题干或片段<input id="stem" required value="中国的首都是哪里？"></label><label id="choices">选项，每行一个。仅查题干可留空<textarea id="options">上海\n广州\n北京\n深圳</textarea></label><button class="primary">查询答案</button></form><div id="answer" class="answer"></div></article>';
   $("kind").onchange = () => {
     $("choices").hidden = !["single", "multi"].includes($("kind").value);
+  };
+  // Do not submit the demo options with a newly pasted question.
+  let demoOptions = true;
+  $("options").oninput = () => { demoOptions = false; };
+  $("stem").oninput = () => {
+    if (demoOptions && $("stem").value !== $("stem").defaultValue) {
+      $("options").value = "";
+      demoOptions = false;
+    }
   };
   $("try").oninput = () => {
     serial++;
@@ -391,26 +400,27 @@ function practice() {
     let seq = ++serial,
       options = $("choices").hidden
         ? []
-        : $("options").value.trim().split("\n");
+        : $("options").value.split("\n").map((v) => v.trim()).filter(Boolean);
     $("answer").textContent = "";
     let d = await api("resolve", {
       bank: +$("bank").value,
       question: { type: $("kind").value, stem: $("stem").value, options },
     });
     if (seq !== serial) return;
-    $("answer").textContent =
-      "\n" +
-      d.answers
-        .map(
-          (v) =>
-            (options.length
-              ? String.fromCharCode(65 + d.question.options.indexOf(v)) + " "
-              : "") + v,
-        )
-        .join("、") +
-      "\n" +
-      d.explanation +
-      " · " +
-      d.source;
+    const format = (values) =>
+      values.map((v) => {
+        const index = d.question.options.indexOf(v);
+        return (index < 0 ? "" : String.fromCharCode(65 + index) + " ") + v;
+      }).join("、");
+    const lines = [];
+    if (d.options_from_bank) lines.push(d.question.stem, "字母按题库顺序，请核对选项文字。");
+    if (d.answers_match === false) {
+      lines.push("题库答案：" + format(d.answers), d.explanation,
+        "AI答案：" + format(d.ai_answers), d.ai_explanation);
+    } else {
+      lines.push(format(d.answers), d.explanation || d.ai_explanation,
+        d.answers_match ? "题库与 AI 一致" : d.source);
+    }
+    $("answer").textContent = lines.filter(Boolean).join("\n");
   });
 }

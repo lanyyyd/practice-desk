@@ -208,6 +208,13 @@ article + article {
   overflow-wrap: anywhere;
   font-size: 17px;
 }
+.answer:not(:empty) {
+  margin-top: 18px;
+  padding: 14px 18px;
+  border-left: 3px solid #08766f;
+  background: #f1f8f7;
+  border-radius: 0 10px 10px 0;
+}
 .demo {
   max-width: 780px;
 }

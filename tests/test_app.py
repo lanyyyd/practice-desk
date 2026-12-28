@@ -313,3 +313,355 @@ def test_agent_guide_examples(client):
         r = client.post("/api/agent/questions", headers=h, json=item)
         assert r.json()["status"] == "created"
     assert len(client.get("/api/questions?bank=3").json()) == 5
+
+
+PANEL = dict(
+    type="single",
+    stem="执行___命令，可以设置浮动控制面板的颜色深浅。",
+    options=["单位与标尺", "用户界面", "常规", "性能"],
+)
+
+
+def import_panel(client):
+    payload = dict(
+        bank=1, question=PANEL, answers=["用户界面"], explanation="题库原解析"
+    )
+    response = client.post("/api/agent/questions", headers=agent(client), json=payload)
+    assert response.json()["status"] == "created"
+    return response.json()["id"]
+
+
+def test_retrieve_fragments_without_weakening_import(client):
+    import_panel(client)
+    for stem in (
+        PANEL["stem"],
+        "第12题 执行什么命令，可以设置浮动控制面板的颜色深浅。",
+        "执行（ ）命令，可以设置浮动",
+        "执行哪个命令可以设置浮动控制面板的颜色深浅?",
+        "设置浮动控制面板的颜色深浅。",
+        "浮动控制面板",
+        "  浮动 控制 面板的颜色  ",
+        "设置浮动控制面版的颜色深浅。",  # one OCR substitution
+    ):
+        for kind in ("stem", "single", "short", "blank"):
+            body = dict(bank=1, question=dict(stem=stem, type=kind, options=[]))
+            response = client.post("/api/resolve", json=body)
+            assert response.status_code == 200, (body, response.text)
+            data = response.json()
+            assert data["source"] == "题库" and data["answers"] == ["用户界面"]
+            assert data["question"]["stem"] == PANEL["stem"]
+            assert data["question"]["options"] == PANEL["options"]
+            assert data["options_from_bank"] and "ai_answers" not in data
+    bad = dict(type="single", stem=PANEL["stem"], options=[])
+    for question in (bad, dict(bad, type="stem")):
+        payload = dict(bank=1, question=question, answers=["用户界面"])
+        assert (
+            client.post(
+                "/api/agent/questions", headers=agent(client), json=payload
+            ).status_code
+            == 422
+        )
+    assert app.one("select count(*) from questions")[0] == 6
+
+
+def test_no_false_fragment_or_wrong_option_order(client, monkeypatch):
+    import_panel(client)
+    client.post("/api/bank", json={"name": "另一科"})
+    monkeypatch.setitem(app.config, "key", "test")
+
+    async def never(*args):
+        pytest.fail("Unresolved fragments must not be sent to AI or stored")
+
+    monkeypatch.setattr(model, "solve", never)
+    for stem in (
+        "设置",
+        "执行什么命令，可以",
+        "不能设置浮动控制面板的颜色深浅",
+        "下列说法正确的是",
+        "与本题完全无关的文字",
+    ):
+        response = client.post(
+            "/api/resolve", json=dict(bank=1, question=dict(stem=stem))
+        )
+        assert response.status_code == 422, (stem, response.text)
+    assert (
+        client.post(
+            "/api/resolve", json=dict(bank=2, question=dict(stem="浮动控制面板"))
+        ).status_code
+        == 422
+    )
+    monkeypatch.setitem(app.config, "key", "")
+    bad = dict(PANEL, options=["设置", "添加", "删除", "用户界面"])
+    assert (
+        client.post("/api/resolve", json=dict(bank=1, question=bad)).status_code == 503
+    )
+    assert app.one("select count(*) from questions")[0] == 6
+
+
+def test_independent_ai_comparison_reordered_and_stem_only(client, monkeypatch):
+    qid = import_panel(client)
+    original = app.one("select result from questions where id=?", qid)[0]
+    calls = []
+
+    async def solve(c, q):
+        calls.append(q)
+        return dict(
+            answers=["用户界面" if len(calls) == 1 else "常规"],
+            explanation="另一份解析",
+        )
+
+    monkeypatch.setattr(model, "solve", solve)
+    monkeypatch.setitem(app.config, "key", "test")
+    result = client.post(
+        "/api/resolve",
+        json=dict(bank=1, question=dict(stem="设置浮动控制面板的颜色深浅。")),
+    ).json()
+    assert result["answers_match"] is True
+    assert result["answers"] == result["ai_answers"] == ["用户界面"]
+    assert calls[0].stem == PANEL["stem"] and calls[0].options == PANEL["options"]
+    changed = dict(
+        PANEL,
+        stem="执行什么命令，可以设置浮动控制面板的颜色深浅？",
+        options=PANEL["options"][::-1],
+    )
+    result = client.post("/api/resolve", json=dict(bank=1, question=changed)).json()
+    assert result["answers_match"] is False and not result["options_from_bank"]
+    assert result["answers"] == ["用户界面"] and result["ai_answers"] == ["常规"]
+    assert (
+        result["ai_explanation"] == "另一份解析"
+        and result["explanation"] == "题库原解析"
+    )
+    assert calls[1].options == result["question"]["options"] == changed["options"]
+    assert app.one("select result from questions where id=?", qid)[0] == original
+    assert app.one("select count(*) from questions")[0] == 6
+    assert not app.jobs
+
+
+def test_ai_error_keeps_bank_answer(client, monkeypatch):
+    monkeypatch.setitem(app.config, "key", "TEST")
+    for error in (
+        app.HTTPException(504, "模型超时"),
+        ValueError("无效的选项"),
+        TimeoutError(),
+    ):
+
+        async def fail(*args):
+            raise error
+
+        monkeypatch.setattr(model, "solve", fail)
+        result = client.post(
+            "/api/resolve", json=dict(bank=1, question=dict(stem="中国的首都"))
+        ).json()
+        assert result["answers"] == ["北京"] and "ai_answers" not in result
+        assert result["source"] == "题库"
+        assert not app.jobs
+
+
+def test_multi_judge_blank_and_short_comparison(client, monkeypatch):
+    answers = iter(
+        [
+            ["北京", "上海"],
+            ["正确"],
+            ["21"],
+            ["绿色植物利用光能，把二氧化碳和水转化为有机物并释放氧气"],
+        ]
+    )
+
+    async def reply(*args):
+        return dict(answers=next(answers))
+
+    monkeypatch.setattr(model, "invoke", reply)
+    monkeypatch.setitem(app.config, "key", "TEST")
+    multi, judge, blank, short = client.get("/api/demo").json()[1:]
+    judge["options"] = ["错", "对"]
+    for question, same in [(multi, True), (judge, True), (blank, False), (short, True)]:
+        result = client.post(
+            "/api/resolve", json=dict(bank=1, question=question)
+        ).json()
+        assert result["answers_match"] == same, result
+        if question == judge:
+            assert result["answers"] == result["ai_answers"] == ["对"]
+    assert app.one("select count(*) from questions")[0] == 5
+
+
+def test_image_only_stem_and_no_guessing(client, monkeypatch):
+    import_panel(client)
+
+    async def extract(*args):
+        return dict(stem="浮动控制面板", type="stem", options=[], complete=False)
+
+    monkeypatch.setattr(model, "invoke", extract)
+    monkeypatch.setitem(app.config, "vision", True)
+    b = io.BytesIO()
+    Image.new("RGB", (50, 50), "white").save(b, "PNG")
+    payload = dict(bank=1, image=base64.b64encode(b.getvalue()).decode())
+    r = client.post("/api/resolve", json=payload)
+    assert r.json()["answers"] == ["用户界面"]
+
+    async def incomplete(*args):
+        return dict(stem=PANEL["stem"], type="single", options=["A"], complete=False)
+
+    monkeypatch.setattr(model, "invoke", incomplete)
+    assert client.post("/api/resolve", json=payload).status_code == 422
+
+
+def test_ambiguous_stem_and_specific_context(client):
+    for prefix, ans in [("春季", "甲"), ("夏季", "乙")]:
+        app.save(
+            1,
+            Question(
+                type="single",
+                stem=prefix + "观测水温变化如何记录？",
+                options=["甲", "乙"],
+            ),
+            dict(answers=[ans]),
+        )
+    r = client.post(
+        "/api/resolve", json=dict(bank=1, question=dict(stem="观测水温变化"))
+    )
+    assert r.status_code == 422 and "补充" in r.json()["detail"]
+    r = client.post(
+        "/api/resolve", json=dict(bank=1, question=dict(stem="夏季观测水温变化"))
+    )
+    assert r.json()["answers"] == ["乙"]
+
+
+def test_concurrent_bank_reviews_merge_and_keep_each_page_order(client, monkeypatch):
+    calls = []
+
+    async def solve(c, q):
+        calls.append(q)
+        await asyncio.sleep(0.1)
+        return dict(answers=["广州"], explanation="")
+
+    monkeypatch.setattr(model, "solve", solve)
+    monkeypatch.setitem(app.config, "key", "test")
+
+    async def concurrent():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app.api),
+            base_url="http://test",
+            headers=client.headers,
+        ) as c:
+            q = (await c.get("/api/demo")).json()[0]
+            options = q["options"]
+            questions = [
+                dict(q, options=options[i:] + options[:i]) for i in range(len(options))
+            ]
+            replies = await asyncio.gather(
+                *(
+                    c.post("/api/resolve", json=dict(bank=1, question=question))
+                    for question in questions
+                )
+            )
+            for req, r in zip(questions, replies, strict=True):
+                data = r.json()
+                assert data["answers"] == ["北京"] and data["ai_answers"] == ["广州"]
+                assert data["answers_match"] is False
+                assert data["question"]["options"] == req["options"]
+
+    asyncio.run(concurrent())
+    assert len(calls) == 1 and not app.jobs
+
+
+def test_fragment_values_and_negation_boundaries():
+    from server.matching import core, stem_score, same_answer
+
+    for snippet, stored in (
+        ("1000米", "1千米等于1000米。"),
+        ("在标准大气压下", "在标准大气压下，水的沸点为100摄氏度。"),
+        ("可再生能源", "下列哪一项不属于可再生能源？"),
+        ("比较公共交通", "请举例比较公共交通和自驾的不同影响。"),
+    ):
+        assert stem_score(core(snippet), core(stored)) > 0
+    for snippet, stored in (
+        ("长度为15厘米的线段有几条", "长度为15毫米的线段有几条"),
+        ("长度是150厘米", "长度是1500厘米"),
+        ("正确的选项是", "不正确的选项是"),
+        ("设置浮动控制面板的颜色深浅", "不能设置浮动控制面板的颜色深浅"),
+        ("5kg的重物", "15kg的重物"),
+        ("应当如何计算3+4的结果", "应当如何计算3-4的结果"),
+        ("水温达到10", "水温达到100摄氏度"),
+        ("回答这道题时选择错误的表述", "回答这道题时选择正确的表述"),
+    ):
+        assert stem_score(core(snippet), core(stored)) == 0, (snippet, stored)
+    q = Question(type="blank", stem="甲为___，乙为___。")
+    assert same_answer(q, ["１２", "３"], ["12", "3"])
+    assert not same_answer(q, ["12", "3"], ["3", "12"])
+    assert not same_answer(q, ["-12", "3"], ["12", "3"])
+
+
+def test_legacy_prompt_upgrade_only_for_defaults(tmp_path, monkeypatch):
+    monkeypatch.setattr(app, "HOME", tmp_path)
+    monkeypatch.setenv("PRACTICE_ADMIN_PASSWORD", "correct-test-pw")
+    monkeypatch.setattr(model, "check_url", lambda url: None)
+    for prompt in [app.V014_EXTRACT, "只按此自定义说明提取练习题目。"]:
+        with TestClient(app.api) as c:
+            c.headers.update(auth(c, "admin", "correct-test-pw"))
+            cfg = dict(app.DEFAULT, key="test", model="demo", extract=prompt)
+            assert c.post("/api/config", json=cfg).status_code == 200
+        with TestClient(app.api):
+            assert app.config["extract"] == (
+                app.EXTRACT if prompt == app.V014_EXTRACT else prompt
+            )
+
+
+def test_import_during_ai_solve_is_never_overwritten(client, monkeypatch):
+    async def solve(c, q):
+        app.save(1, q, dict(answers=["用户界面"], explanation="刚导入的原题"))
+        return dict(answers=["常规"], explanation="AI解析")
+
+    monkeypatch.setattr(model, "solve", solve)
+    monkeypatch.setitem(app.config, "key", "mock")
+    result = client.post("/api/resolve", json=dict(bank=1, question=PANEL)).json()
+    assert result["source"] == "题库" and result["answers_match"] is False
+    assert result["answers"] == ["用户界面"] and result["ai_answers"] == ["常规"]
+    assert app.one("select count(*) from questions")[0] == 6
+    assert app.lookup(1, Question(**PANEL)).result["answers"] == ["用户界面"]
+
+
+def test_search_one_bank_of_two_hundred(client):
+    client.post("/api/bank", json={"name": "设计练习"})
+    app.save(2, Question(**PANEL), dict(answers=["用户界面"]))
+    for i in range(199):
+        question = Question(
+            **dict(PANEL, stem=f"设置浮动控制面板第{i + 1}个按钮的快捷键。")
+        )
+        app.save(2, question, dict(answers=["性能"]))
+    assert app.one("select count(*) from questions where bank=2")[0] == 200
+    r = client.post(
+        "/api/resolve",
+        json=dict(bank=2, question=dict(stem="设置浮动控制面板的颜色深浅。")),
+    )
+    assert (
+        r.json()["answers"] == ["用户界面"]
+        and r.json()["question"]["stem"] == PANEL["stem"]
+    )
+
+
+def test_ai_letter_comparison_uses_the_model_input_order(client, monkeypatch):
+    import_panel(client)
+    answers = iter([["Ｂ"], ["B. 常规"], ["C、常规"], ["F"], ["B", "A"]])
+
+    async def reply(*args):
+        return dict(answers=next(answers))
+
+    monkeypatch.setattr(model, "invoke", reply)
+    monkeypatch.setitem(app.config, "key", "test")
+    for options, expected in (
+        ([], True),
+        (PANEL["options"][::-1], False),
+        (PANEL["options"][::-1], None),  # label and answer text disagree
+        (PANEL["options"], None),  # label outside the given options
+    ):
+        q = dict(PANEL, options=options)
+        result = client.post("/api/resolve", json=dict(bank=1, question=q)).json()
+        assert result["answers"] == ["用户界面"]
+        assert result.get("answers_match") is expected
+        if expected is False:
+            assert result["ai_answers"] == ["常规"]
+        if expected is None:
+            assert "ai_answers" not in result
+    multi = client.get("/api/demo").json()[1]
+    data = client.post("/api/resolve", json=dict(bank=1, question=multi)).json()
+    assert data["answers_match"] and data["ai_answers"] == ["上海", "北京"]

@@ -341,7 +341,7 @@ public partial class MainWindow : Window
             if (!revision.Accept(seq)) return;
             var copy = AnswerCopy.TryCopy(r, AutoCopyShort.IsChecked == true, WriteAnswer);
             if (copy == AnswerCopy.Outcome.Copied)
-                Status.Text = "简答题答案已复制到剪贴板，可按 Ctrl+V 粘贴。";
+                Status.Text = r.Disagrees ? "两份答案不同，已复制题库中的简答题正文。" : "简答题答案已复制到剪贴板，可按 Ctrl+V 粘贴。";
             else if (copy == AnswerCopy.Outcome.Unavailable)
                 Status.Text = "剪贴板不可用，答案仍在悬浮窗中。可稍后重新查询。";
         }
@@ -364,7 +364,8 @@ public partial class MainWindow : Window
         label.FontSize = Size.Value;
         label.Foreground = Ink.SelectedIndex switch { 1 => Brushes.White, 2 => Brushes.RoyalBlue, _ => Brushes.Black };
         popup.Background = new SolidColorBrush(Color.FromArgb((byte)(255 * OpacitySlider.Value / 100), 255, 255, 255));
-        Status.Text = "答案来源 · " + current.source + "　拖动文字调整位置。";
+        string source = current.Disagrees ? "题库与 AI 不同" : current.answers_match == true ? "题库与 AI 一致" : current.source;
+        Status.Text = "答案来源 · " + source + (current.options_from_bank ? "　字母按题库顺序，请核对选项文字。" : "　拖动文字调整位置。");
         bool opening = !popup.IsVisible;
         if (opening) popup.Show();
         popup.UpdateLayout();

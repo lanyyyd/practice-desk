@@ -90,3 +90,39 @@ Check(AnswerVisibility.SameExceptTint(original, [255, 241, 225, 255, 51, 48, 48,
 Check(!AnswerVisibility.SameExceptTint(original, [255, 255, 255, 0, 50, 50, 255, 0]));
 Check(!AnswerVisibility.SameExceptTint(original, [255, 255, 255, 0]));
 Console.WriteLine("Two-second display, transient refresh and hover tint tests OK");
+
+var tail = "设置浮动控制面板的颜色深浅。";
+var fragment = Question.Parse(tail, 0);
+Check(fragment.type == "stem" && fragment.stem == tail && fragment.options.Length == 0);
+Check(Question.ParseOcr("单选题\n" + tail, 0).type == "single");
+Check(Question.Parse(tail, 2).type == "multi");
+var inline = Question.Parse(tail + " A. 单位与标尺 B. 用户界面 C. 常规 D. 性能", 0);
+Check(inline.stem == tail && inline.type == "single" && inline.options.Length == 4 && inline.options[1] == "用户界面");
+try { Question.Parse(tail + "\nA. 一项", 0); throw new Exception("Partial options accepted"); }
+catch (FormatException) { }
+var fromServer = System.Text.Json.JsonSerializer.Deserialize<Result>("""
+    {"question":{"type":"single","stem":"执行___命令，可以设置浮动控制面板的颜色深浅。","options":["常规","用户界面","性能","单位与标尺"],"blanks":0},
+     "source":"题库","answers":["用户界面"],"explanation":"题库说明","ai_answers":["用户界面"],
+     "ai_explanation":"复核说明","answers_match":true,"options_from_bank":true}
+    """)!;
+Check(fromServer.Render(0) == "B 用户界面");
+var split = fromServer with { ai_answers = ["常规"], answers_match = false, options_from_bank = false };
+Check(split.Render(0) == "题库答案：B\nAI答案：A");
+Check(split.Render(1) == "题库答案：B 用户界面\nAI答案：A 常规");
+Check(split.Render(2).Contains("题库说明") && split.Render(2).Contains("复核说明"));
+for (int i=0; i<4; i++)
+{
+    var equal = fromServer.Render(i);
+    Check(equal.Split("用户界面").Length == 2 && !equal.Contains("题库答案") && !equal.Contains("AI答案"));
+    Check(split.Render(i).Contains("题库答案") && split.Render(i).Contains("AI答案"));
+}
+var splitMulti = a with { ai_answers = ["北京","广州"], answers_match = false };
+Check(splitMulti.Render(0) == "题库答案：A、B\nAI答案：B、C");
+var splitText = shortReply with { ai_answers = ["另一种解释"], answers_match = false };
+Check(splitText.Render(1) == "题库答案：" + body + "\nAI答案：另一种解释");
+Check(AnswerCopy.TryCopy(splitText, true, Store) == AnswerCopy.Outcome.Copied && copied == body);
+var oldServer = System.Text.Json.JsonSerializer.Deserialize<Result>("""
+    {"question":{"type":"short","stem":"旧版题目","options":[]},"source":"题库","answers":["旧版答案"],"explanation":""}
+    """)!;
+Check(oldServer.Render(1) == "旧版答案");
+Console.WriteLine("Partial queries and bank / independent AI rendering in all views OK");

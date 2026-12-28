@@ -1,7 +1,6 @@
 import asyncio, hashlib, hmac, os, secrets, sqlite3, time, json, io, base64
 from contextlib import asynccontextmanager
 from pathlib import Path
-from difflib import SequenceMatcher
 from typing import Annotated
 from fastapi import FastAPI, Depends, Request, HTTPException, Header
 from fastapi.responses import FileResponse, JSONResponse
@@ -11,13 +10,15 @@ from pydantic import BaseModel, ConfigDict, Field
 from cryptography.fernet import Fernet
 from PIL import Image, ImageDraw
 from . import model
+from .matching import AmbiguousStem, Match, match_rows, same_answer
 from .questions import (
     Question,
+    StemQuery,
     DEMO,
     EXTRACT,
+    V014_EXTRACT,
     SOLVE,
     fingerprint,
-    key,
     project,
     validate,
 )
@@ -121,6 +122,10 @@ def init():
             raise
     row = one("select secret from settings where id=1")
     config = DEFAULT | (json.loads(cipher.decrypt(row[0])) if row else {})
+    # Older installations persisted the then-default prompt with the key.
+    # Leave custom prompts intact and upgrade only an exact default.
+    if config["extract"] == V014_EXTRACT:
+        config["extract"] = EXTRACT
     gate = asyncio.Semaphore(config["parallel"])
     if not one("select 1 from users where admin=1"):
         pw = os.getenv("PRACTICE_ADMIN_PASSWORD", "")
@@ -280,44 +285,36 @@ async def banks(u=Depends(user)):
 
 
 def lookup(bank, q):
-    row = one(
-        "select result from questions where bank=? and exact=?", bank, fingerprint(q)
+    if isinstance(q, Question):
+        row = one(
+            "select result from questions where bank=? and exact=?",
+            bank,
+            fingerprint(q),
+        )
+        if row:
+            return Match(q, project(q, json.loads(row[0])), 1.0)
+    # A fragment may begin anywhere. Search the whole selected bank, including
+    # rows with different fingerprints or a different layout of the blanks.
+    return match_rows(
+        q,
+        db.execute(
+            "select question,result from questions where bank=? order by id", (bank,)
+        ),
     )
-    if row:
-        return json.loads(row[0])
-    for r in rows(
-        "select question,result from questions where bank=? and loose=? limit 8",
-        bank,
-        fingerprint(q, True),
-    ):
-        old = Question.model_validate_json(r["question"])
-        a, b = key(old, True), key(q, True)
-        if (
-            a != b
-            or SequenceMatcher(None, old.stem, q.stem, autojunk=False).ratio() < 0.98
-        ):
-            continue
-        try:
-            return project(q, json.loads(r["result"]))
-        except ValueError:
-            continue
 
 
-async def work(bank, q, name):
+async def work(bank, q, name, compare):
     async with gate:
-        result = lookup(bank, q)
-        if result:
-            return result
-        if not config["key"]:
-            raise HTTPException(503, "题库未命中，请管理员配置模型")
         event(name, bank, "解题")
         result = await model.solve(config, q)
-        # Import may have completed while the provider was answering.
-        imported = lookup(bank, q)
-        if imported:
-            return imported
-        save(bank, q, result)
-        return result
+        # Only complete new questions can be stored. An import made while AI
+        # was answering takes precedence and is compared like any other hit.
+        imported = False
+        if not compare and enabled(bank):
+            imported = lookup(bank, q) is not None
+            if not imported:
+                save(bank, q, result)
+        return result, imported
 
 
 def finished(k, t):
@@ -328,7 +325,7 @@ def finished(k, t):
 
 class Query(BaseModel):
     bank: int
-    question: Question | None = None
+    question: Question | StemQuery | None = None
     image: str | None = Field(None, max_length=5800000)
 
 
@@ -347,23 +344,52 @@ async def resolve(d: Query, u=Depends(user)):
             async with gate:
                 event(name, bank, "识图")
                 q = await model.extract(config, d.image)
-        result = lookup(bank, q)
-        source = "题库"
-        if not result:
-            k = (bank, fingerprint(q))
+        hit = lookup(bank, q)
+        if not hit and isinstance(q, StemQuery):
+            raise HTTPException(422, "未匹配到题库，请补充题干或完整选项")
+        if not hit and not config["key"]:
+            raise HTTPException(503, "题库未命中，请管理员配置模型")
+
+        target = hit.question if hit else q
+        source = "题库" if hit else "AI"
+        ai = None
+        if config["key"]:
+            k = (bank, fingerprint(target))
             if k in jobs:
-                source = "合并"
+                if not hit:
+                    source = "合并"
             else:
-                source = "AI"
-                t = jobs[k] = asyncio.create_task(work(bank, q, name))
+                t = jobs[k] = asyncio.create_task(work(bank, target, name, bool(hit)))
                 t.add_done_callback(lambda t: finished(k, t))
-            result = await asyncio.shield(jobs[k])
+            try:
+                result, imported = await asyncio.shield(jobs[k])
+                if not hit and imported:
+                    hit = lookup(bank, q)
+                    if hit:
+                        target, source = hit.question, "题库"
+                ai = project(target, result)
+            except (ValueError, HTTPException, TimeoutError):
+                if not hit:
+                    raise
+                event(name, bank, "AI 复核失败")
+
         await user("Bearer " + u["token"])
         if not enabled(bank):
             raise HTTPException(403, "题库已停用")
-        out = project(q, result)
+        out = dict(hit.result if hit else ai)
+        if hit:
+            out["options_from_bank"] = hit.options_from_bank
+            if ai:
+                out.update(
+                    ai_answers=ai["answers"],
+                    ai_explanation=ai.get("explanation", ""),
+                    answers_match=same_answer(target, out["answers"], ai["answers"]),
+                )
         event(name, bank, source, (time.monotonic() - start) * 1000)
-        return dict(question=q, source=source, **out)
+        return dict(question=target, source=source, **out)
+    except AmbiguousStem as e:
+        event(name, bank, "失败")
+        raise HTTPException(422, str(e)) from None
     except (ValueError, HTTPException) as e:
         event(name, bank, "失败")
         if isinstance(e, HTTPException):

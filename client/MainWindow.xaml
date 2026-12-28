@@ -40,7 +40,7 @@
    <StackPanel><TextBlock Text="题型"/><ComboBox x:Name="Kind" SelectedIndex="0" SelectionChanged="Changed"><ComboBoxItem>自动判断</ComboBoxItem><ComboBoxItem>单选题</ComboBoxItem><ComboBoxItem>多选题</ComboBoxItem><ComboBoxItem>判断题</ComboBoxItem><ComboBoxItem>填空题</ComboBoxItem><ComboBoxItem>简答题</ComboBoxItem></ComboBox></StackPanel>
   </UniformGrid>
   <WrapPanel><Button Content="框选并开始" Click="SelectArea" Background="#08766F" Foreground="White"/><Button Content="暂停" Click="Pause"/><Button Content="重新识别" Click="Retry"/><Button Content="模拟页" Click="Demo"/></WrapPanel>
-  <TextBlock Margin="0,7,0,0" FontSize="12" Foreground="#607688" Text="只框题型、题干和选项。让练习页保持在前台，避免答题区域被遮挡。切换窗口后会暂停读取。"/>
+  <TextBlock Margin="0,7,0,0" FontSize="12" Foreground="#607688" Text="可只框题干片段。带齐选项才能按页面顺序显示字母。切换窗口后会暂停读取。"/>
  </StackPanel></Border>
  <Border Style="{StaticResource card}"><StackPanel>
   <TextBlock Text="答案窗口" FontWeight="Bold" FontSize="16" Margin="0,0,0,7"/>
@@ -61,7 +61,7 @@
   </UniformGrid>
  </StackPanel></Border>
  <Expander Header="手动粘贴题目" Expanded="Pause"><StackPanel Margin="3,10">
-  <TextBlock Text="每个选项单独一行，使用 A. 北京 这样的格式。"/>
+  <TextBlock Text="可只粘贴半段题干。带选项时每行一个，例如 A. 北京。"/>
   <TextBox x:Name="Manual" AcceptsReturn="True" MinHeight="110" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"/>
   <Button Content="查询" Click="Submit"/>
  </StackPanel></Expander>
