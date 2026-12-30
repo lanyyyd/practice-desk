@@ -162,6 +162,28 @@ a {
   font-size: 26px;
   display: block;
 }
+
+.models {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin: 2px 0 16px;
+  padding: 12px 14px;
+  border: 1px solid #dce4eb;
+  border-radius: 10px;
+  background: #f8fbfc;
+}
+.models label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+}
+.models input[type="checkbox"] {
+  width: auto;
+  margin: 0;
+}
+
 .split {
   display: grid;
   grid-template-columns: 1fr 1.4fr;

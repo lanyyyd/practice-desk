@@ -5,6 +5,9 @@ from PIL import Image
 from fastapi import HTTPException
 from .questions import Question, StemQuery, EXTRACT, SOLVE, typography, validate
 
+EFFORTS = ("low", "high", "max")
+DEFAULT_EFFORT = "low"
+
 
 def check_url(url):
     u = urlsplit(url)
@@ -39,6 +42,9 @@ def clean_image(data):
 async def invoke(config, prompt, content):
     if not config.get("key") or not config.get("model"):
         raise HTTPException(503, "题库未命中，请管理员先配置 AI 接口")
+    effort = config.get("effort") or DEFAULT_EFFORT
+    if effort not in EFFORTS:
+        raise HTTPException(422, "所选思考强度不可用")
     try:
         async with asyncio.timeout(config["timeout"]):
             await asyncio.to_thread(check_url, config["base"])
@@ -47,6 +53,7 @@ async def invoke(config, prompt, content):
             ) as client:
                 body = dict(
                     model=config["model"],
+                    reasoning_effort=effort,
                     messages=[
                         dict(role="system", content=prompt),
                         dict(role="user", content=content),
@@ -132,3 +139,43 @@ async def solve(c, q):
     ):
         result = {**result, "answers": [option_answer(q, a) for a in result["answers"]]}
     return validate(q, result)
+
+
+async def list_models(base, key, timeout=20):
+    try:
+        async with asyncio.timeout(timeout):
+            await asyncio.to_thread(check_url, base)
+            async with httpx.AsyncClient(
+                timeout=timeout, trust_env=False
+            ) as client:
+                res = await client.get(
+                    base.rstrip("/") + "/models",
+                    headers={"Authorization": "Bearer " + key},
+                )
+                res.raise_for_status()
+                payload = res.json()
+    except (TimeoutError, httpx.TimeoutException):
+        raise HTTPException(504, "获取模型列表超时") from None
+    except httpx.HTTPStatusError as e:
+        raise HTTPException(
+            502, f"模型接口返回 {e.response.status_code}，请检查地址和密钥"
+        ) from None
+    except HTTPException:
+        raise
+    except ValueError:
+        raise HTTPException(400, "请填写有效的 HTTPS 公网接口地址") from None
+    except Exception:
+        raise HTTPException(502, "模型接口连接或返回格式异常") from None
+    items = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(items, list) and isinstance(payload, dict):
+        items = payload.get("models")
+    ids = []
+    for item in items or []:
+        value = item if isinstance(item, str) else None
+        if isinstance(item, dict):
+            value = item.get("id") or item.get("name")
+        if isinstance(value, str) and value.strip() and value.strip() not in ids:
+            ids.append(value.strip()[:200])
+    if not ids:
+        raise HTTPException(502, "模型接口没有返回可用模型")
+    return ids[:200]

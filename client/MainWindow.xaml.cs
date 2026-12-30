@@ -1,13 +1,16 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using Forms = System.Windows.Forms;
@@ -19,9 +22,23 @@ namespace Desk;
 
 public partial class MainWindow : Window
 {
+    const uint ModNoRepeat = 0x4000;
+    const int HotkeyMessage = 0x0312;
+    const int HotkeyId = 0x5044;
+
     readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(400) };
     readonly TextBlock label = new() { TextWrapping = TextWrapping.Wrap, MaxWidth = 460, Padding = new Thickness(10), FontWeight = FontWeights.Medium };
-    readonly Window popup = new() { Title = "练习答案", AllowsTransparency = true, WindowStyle = WindowStyle.None, Topmost = true, ShowActivated = false, ResizeMode = ResizeMode.NoResize, ShowInTaskbar = false, SizeToContent = SizeToContent.WidthAndHeight, MaxHeight = 350, Background = Brushes.Transparent };
+    readonly TextBlock stateLabel = new()
+    {
+        TextWrapping = TextWrapping.Wrap,
+        MaxWidth = 460,
+        Padding = new Thickness(12, 8, 12, 2),
+        FontWeight = FontWeights.Medium,
+        FontSize = 12,
+        Foreground = new SolidColorBrush(Color.FromRgb(8, 118, 111)),
+        Visibility = Visibility.Collapsed,
+    };
+    readonly Window popup = new() { Title = "练习答案", AllowsTransparency = true, WindowStyle = WindowStyle.None, Topmost = true, ShowActivated = false, ResizeMode = ResizeMode.NoResize, ShowInTaskbar = false, SizeToContent = SizeToContent.WidthAndHeight, MaxHeight = 380, Background = Brushes.Transparent };
     readonly AnswerWindow output;
     Drawing.Bitmap? cleanFrame;
     readonly Lazy<LocalOcr> ocr = new(() => new LocalOcr());
@@ -32,9 +49,28 @@ public partial class MainWindow : Window
     IntPtr target;
     string title = "", previous = "", sent = "", lastQuestion = "";
     bool ready, reading, active, finishing;
+    bool answerVisible;
+    bool manualRunning;
     readonly Revision revision = new();
     readonly AnswerVisibility visibility = new();
     CancellationTokenSource cancel = new();
+
+    // Overlay status: capture -> upload -> waiting for the model.
+    long statusSeq;
+    string stage = "idle";
+    long uploadShownAt;
+    CancellationTokenSource? statusTimer;
+
+    // Global manual-mode shortcut.
+    HotkeyBinding hotkey = HotkeyBinding.Default;
+    HwndSource? source;
+    bool hotkeyRegistered;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+    [DllImport("user32.dll")]
+    static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
     [STAThread]
     public static int Main(string[] args)
     {
@@ -91,7 +127,7 @@ public partial class MainWindow : Window
         Show();
         Preview(this, new RoutedEventArgs());
         Flush();
-        var display = Forms.Screen.FromHandle(new System.Windows.Interop.WindowInteropHelper(this).Handle);
+        var display = Forms.Screen.FromHandle(new WindowInteropHelper(this).Handle);
         var expected = new PopupPlacement();
         void CheckCenter() => AssertNear(output.Bounds.Location,
             expected.Locate(display.Bounds, display.WorkingArea, output.Bounds.Size));
@@ -137,6 +173,10 @@ public partial class MainWindow : Window
         Stop();
         Bank.ItemsSource = new[] { new BankItem(1, "测试") };
         Bank.SelectedIndex = 0;
+        Model.Items.Clear();
+        Model.Items.Add("smoke-model");
+        Model.IsEnabled = true;
+        Model.SelectedIndex = 0;
         View.SelectedIndex = 1;
         using var testClient = new HttpClient(new SmokeAnswerHandler()) { BaseAddress = new Uri("http://localhost/") };
         var original = http;
@@ -162,8 +202,10 @@ public partial class MainWindow : Window
             if (request.Content?.Headers.ContentLength is not > 0) throw new InvalidDataException("Missing Content-Length");
             using var body = JsonDocument.Parse(await request.Content.ReadAsStringAsync(token));
             if (!body.RootElement.GetProperty("progressive").GetBoolean() ||
-                string.IsNullOrEmpty(body.RootElement.GetProperty("image").GetString()))
-                throw new InvalidDataException("Expected image request");
+                string.IsNullOrEmpty(body.RootElement.GetProperty("image").GetString()) ||
+                body.RootElement.GetProperty("model").GetString() != "smoke-model" ||
+                body.RootElement.GetProperty("effort").GetString() != "low")
+                throw new InvalidDataException("Expected image request with selected model and default effort");
             var first = new Result(new Question("single", "测试题", ["广州", "北京"]),
                 ["北京"], "", "题库", review_pending: true);
             var last = first with { ai_answers = ["广州"], answers_match = false, review_pending = false };
@@ -175,14 +217,24 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
-        popup.Content = new ScrollViewer { Content = label, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = 340 };
+        var content = new StackPanel();
+        content.Children.Add(stateLabel);
+        content.Children.Add(new ScrollViewer { Content = label, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = 330 });
+        popup.Content = content;
         output = new AnswerWindow(popup, label, () =>
-            timer.IsEnabled && !area.IsEmpty ? Forms.Screen.FromRectangle(area) :
-            Forms.Screen.FromHandle(new System.Windows.Interop.WindowInteropHelper(this).Handle));
+            (timer.IsEnabled || manualRunning) && !area.IsEmpty ? Forms.Screen.FromRectangle(area) :
+            Forms.Screen.FromHandle(new WindowInteropHelper(this).Handle));
         popup.Closing += (_, e) => { if (!finishing) { e.Cancel = true; popup.Hide(); } };
-        Closed += (_, _) => { finishing = true; Stop(); popup.Close(); http.Dispose(); };
+        Closed += (_, _) => { finishing = true; RemoveHotkey(); Stop(); popup.Close(); http.Dispose(); };
+        SourceInitialized += (_, _) =>
+        {
+            source = HwndSource.FromHwnd(new WindowInteropHelper(this).Handle);
+            source?.AddHook(WndProc);
+        };
         timer.Tick += Tick;
         Manual.TextChanged += (_, _) => Invalidate();
+        LoadHotkey();
+        LoadEffort();
         ready = true;
         var file = Path.Combine(AppContext.BaseDirectory, "server.txt");
         if (File.Exists(file)) Address.Text = File.ReadAllText(file).Trim();
@@ -206,6 +258,7 @@ public partial class MainWindow : Window
             var d = await Request<JsonElement>(http, "api/login", new { name = Username.Text.Trim(), password = Password.Password });
             Password.Clear(); http.DefaultRequestHeaders.Authorization = new("Bearer", d.GetProperty("token").GetString());
             var banks = await Request<BankItem[]>(http, "api/banks");
+            await LoadModelsAsync();
             Bank.ItemsSource = banks; Bank.SelectedIndex = banks.Length > 0 ? 0 : -1;
             Session.Visibility = Exit.Visibility = Visibility.Visible; LoginPanel.Visibility = Visibility.Collapsed;
             Status.Text = banks.Length > 0 ? "选择练习网页，再框选题区。" : "暂无已启用的题库，请联系管理员。";
@@ -213,9 +266,127 @@ public partial class MainWindow : Window
         catch (Exception ex) { Status.Text = ex.Message; }
         finally { Login.IsEnabled = true; }
     }
+    async Task LoadModelsAsync()
+    {
+        var items = new List<string>();
+        string? selectedDefault = null;
+        List<string>? efforts = null;
+        string? defaultEffort = null;
+        try
+        {
+            using var r = await http.GetAsync("api/models");
+            if (r.IsSuccessStatusCode)
+            {
+                using var doc = JsonDocument.Parse(await r.Content.ReadAsStringAsync());
+                if (doc.RootElement.TryGetProperty("models", out var list) && list.ValueKind == JsonValueKind.Array)
+                    foreach (var item in list.EnumerateArray())
+                    {
+                        var name = item.GetString();
+                        if (!string.IsNullOrWhiteSpace(name) && !items.Contains(name)) items.Add(name);
+                    }
+                if (doc.RootElement.TryGetProperty("default", out var def) && def.ValueKind == JsonValueKind.String)
+                    selectedDefault = def.GetString();
+                if (doc.RootElement.TryGetProperty("efforts", out var effortList) && effortList.ValueKind == JsonValueKind.Array)
+                {
+                    efforts = new List<string>();
+                    foreach (var item in effortList.EnumerateArray())
+                    {
+                        var name = item.GetString();
+                        if (!string.IsNullOrWhiteSpace(name) && !efforts.Contains(name)) efforts.Add(name);
+                    }
+                }
+                if (doc.RootElement.TryGetProperty("default_effort", out var de) && de.ValueKind == JsonValueKind.String)
+                    defaultEffort = de.GetString();
+            }
+        }
+        catch { }
+        SetEfforts(efforts != null ? efforts : DefaultEfforts, ReadSavedEffort() ?? defaultEffort ?? DefaultEffort);
+        Model.Items.Clear();
+        if (items.Count == 0)
+        {
+            Model.Items.Add("服务端未配置可切换模型");
+            Model.IsEnabled = false;
+            Model.SelectedIndex = 0;
+            Effort.IsEnabled = false;
+            return;
+        }
+        foreach (var name in items) Model.Items.Add(name);
+        Model.IsEnabled = true;
+        int index = selectedDefault == null ? -1 : items.IndexOf(selectedDefault);
+        Model.SelectedIndex = index >= 0 ? index : 0;
+    }
+    string? SelectedModel()
+    {
+        if (!Model.IsEnabled || Model.SelectedItem is not string name || string.IsNullOrWhiteSpace(name)) return null;
+        return name;
+    }
+    void ModelChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!ready || Session.Visibility != Visibility.Visible) return;
+        if (SelectedModel() is string name)
+            Status.Text = "当前模型：" + name + "。切换模型后下一次查询生效。";
+    }
+
+    // ---------- reasoning effort ----------
+
+    static readonly string[] DefaultEfforts = ["low", "high", "max"];
+    const string DefaultEffort = "low";
+    static string EffortFile => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PracticeDesk", "effort.txt");
+
+    string? ReadSavedEffort()
+    {
+        try
+        {
+            if (!File.Exists(EffortFile)) return null;
+            var value = File.ReadAllText(EffortFile).Trim().ToLowerInvariant();
+            return DefaultEfforts.Contains(value) ? value : null;
+        }
+        catch { return null; }
+    }
+    void LoadEffort() => SetEfforts(DefaultEfforts, ReadSavedEffort() ?? DefaultEffort);
+    void SetEfforts(IEnumerable<string> values, string preferred)
+    {
+        var items = values
+            .Select(v => (v ?? "").Trim().ToLowerInvariant())
+            .Where(v => v.Length > 0)
+            .Distinct()
+            .ToList();
+        if (items.Count == 0) items.AddRange(DefaultEfforts);
+        Effort.Items.Clear();
+        foreach (var item in items) Effort.Items.Add(item);
+        var pick = items.FirstOrDefault(v => v == preferred.Trim().ToLowerInvariant());
+        Effort.SelectedItem = pick ?? items[0];
+        Effort.IsEnabled = true;
+    }
+    string? SelectedEffort()
+    {
+        if (!Effort.IsEnabled || Effort.SelectedItem is not string value || string.IsNullOrWhiteSpace(value)) return null;
+        return value;
+    }
+    void SaveEffort()
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(EffortFile);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            if (Effort.SelectedItem is string value) File.WriteAllText(EffortFile, value);
+        }
+        catch { }
+    }
+    void EffortChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!ready) return;
+        SaveEffort();
+        if (Session.Visibility != Visibility.Visible) return;
+        if (SelectedEffort() is string value)
+            Status.Text = "思考强度：" + value + "。下一次查询生效。";
+    }
     async void SignOut(object sender, RoutedEventArgs e)
     {
-        Stop(); target = IntPtr.Zero; Manual.Clear();
+        Stop(); target = IntPtr.Zero; area = Drawing.Rectangle.Empty; Manual.Clear();
+        Model.Items.Clear(); Model.Items.Add("服务端未配置可切换模型"); Model.IsEnabled = false;
+        Effort.IsEnabled = false;
         var old = http; Session.Visibility = Exit.Visibility = Visibility.Collapsed; LoginPanel.Visibility = Visibility.Visible;
         Status.Text = "已退出。"; try { await old.PostAsync("api/logout", AnswerFeed.Json(new { })); } catch { } finally { old.Dispose(); }
     }
@@ -228,14 +399,33 @@ public partial class MainWindow : Window
     {
         revision.Next(); cancel.Cancel(); cancel.Dispose(); cancel = new();
         cleanFrame?.Dispose(); cleanFrame = null;
-        previous = sent = lastQuestion = ""; current = null; popup.Hide();
+        previous = sent = lastQuestion = ""; current = null;
+        HideOverlay();
     }
-    void Stop() { timer.Stop(); active = false; Invalidate(); }
+    void Stop()
+    {
+        timer.Stop(); active = false;
+        manualRunning = false; RemoveHotkey();
+        Invalidate();
+    }
     void Changed(object sender, SelectionChangedEventArgs e) { if (!ready) return; Stop(); target = IntPtr.Zero; Status.Text = "设置已更改，请重新框选。"; }
     void Pause(object sender, RoutedEventArgs e) { Stop(); Status.Text = "已暂停。"; }
     void Retry(object sender, RoutedEventArgs e)
     {
         Stop(); if (target == IntPtr.Zero) { Status.Text = "请先框选题区。"; return; }
+        if (Trigger.SelectedIndex == 1)
+        {
+            manualRunning = true;
+            if (!InstallHotkey())
+            {
+                manualRunning = false;
+                Status.Text = "快捷键 " + hotkey + " 已被占用，请更换。";
+                return;
+            }
+            Status.Text = "手动模式已开启：按 " + hotkey + " 截取选区搜题。";
+            WindowState = WindowState.Minimized;
+            return;
+        }
         timer.Start(); Status.Text = "请切回绑定的网页。"; WindowState = WindowState.Minimized;
     }
     async void SelectArea(object sender, RoutedEventArgs e)
@@ -255,12 +445,25 @@ public partial class MainWindow : Window
         {
             target = IntPtr.Zero; Fail("请选择同一练习窗口内的完整区域。"); return;
         }
+        if (Trigger.SelectedIndex == 1)
+        {
+            manualRunning = true;
+            if (!InstallHotkey())
+            {
+                manualRunning = false;
+                Fail("快捷键 " + hotkey + " 已被占用，请更换。");
+                return;
+            }
+            Status.Text = "手动模式已开启：按 " + hotkey + " 截取选区搜题。";
+            WindowState = WindowState.Minimized;
+            return;
+        }
         timer.Start(); Status.Text = "正在监测题区";
     }
     void CenterAnswer(object sender, RoutedEventArgs e)
     {
         output.Center();
-        if (!popup.IsVisible && !timer.IsEnabled) Preview(sender, e);
+        if (!popup.IsVisible && !timer.IsEnabled && !manualRunning) Preview(sender, e);
         Status.Text = "已恢复居中。按住答案文字或周围留白可拖动。";
     }
     void Fail(string message)
@@ -273,6 +476,193 @@ public partial class MainWindow : Window
     bool BoundWindowActive() => target != IntPtr.Zero && ScreenApi.GetForegroundWindow() == target &&
         ScreenApi.Title(target) == title && ScreenApi.Position(target) == bounds;
     bool Focused() => BoundWindowActive() && ScreenApi.Clear(area, target, output.Handle);
+
+    // ---------- global hotkey / manual mode ----------
+
+    static string HotkeyFile => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PracticeDesk", "hotkey.txt");
+
+    void LoadHotkey()
+    {
+        try
+        {
+            if (File.Exists(HotkeyFile) && HotkeyBinding.TryParse(File.ReadAllText(HotkeyFile).Trim(), out var saved))
+                hotkey = saved;
+        }
+        catch { }
+        Hotkey.Text = hotkey.ToString();
+    }
+    void SaveHotkey()
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(HotkeyFile);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            File.WriteAllText(HotkeyFile, hotkey.ToString());
+        }
+        catch { }
+    }
+    void RecordHotkey(object sender, KeyEventArgs e)
+    {
+        e.Handled = true;
+        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        if (key is Key.LeftCtrl or Key.RightCtrl or Key.LeftAlt or Key.RightAlt
+            or Key.LeftShift or Key.RightShift or Key.LWin or Key.RWin or Key.None) return;
+        var candidate = new HotkeyBinding(Keyboard.Modifiers, key);
+        if (!candidate.IsAllowed)
+        {
+            Status.Text = "请使用 F1–F24，或搭配 Ctrl / Alt / Shift / Win 的字母、数字键。";
+            return;
+        }
+        var old = hotkey;
+        hotkey = candidate;
+        if (manualRunning && !InstallHotkey())
+        {
+            hotkey = old;
+            Hotkey.Text = old.ToString();
+            InstallHotkey();
+            Status.Text = "快捷键 " + candidate + " 已被占用，请更换。";
+            return;
+        }
+        Hotkey.Text = hotkey.ToString();
+        SaveHotkey();
+        Status.Text = manualRunning
+            ? "手动模式已开启：按 " + hotkey + " 截取选区搜题。"
+            : "截图快捷键已设为 " + hotkey + "。";
+    }
+    bool InstallHotkey()
+    {
+        RemoveHotkey();
+        if (source == null || source.Handle == IntPtr.Zero) return false;
+        if (!RegisterHotKey(source.Handle, HotkeyId, hotkey.Win32Modifiers | ModNoRepeat, hotkey.VirtualKey))
+            return false;
+        hotkeyRegistered = true;
+        return true;
+    }
+    void RemoveHotkey()
+    {
+        if (hotkeyRegistered && source != null)
+            UnregisterHotKey(source.Handle, HotkeyId);
+        hotkeyRegistered = false;
+    }
+    IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == HotkeyMessage && wParam.ToInt32() == HotkeyId)
+        {
+            handled = true;
+            if (manualRunning)
+                Dispatcher.BeginInvoke(new Action(() => { _ = ManualCaptureAsync(); }));
+        }
+        return IntPtr.Zero;
+    }
+
+    // ---------- overlay status ----------
+
+    void CancelStatusTimer()
+    {
+        if (statusTimer == null) return;
+        try { statusTimer.Cancel(); } catch { }
+        statusTimer.Dispose();
+        statusTimer = null;
+    }
+    void HideOverlay()
+    {
+        CancelStatusTimer();
+        statusSeq = 0; stage = "idle"; uploadShownAt = 0;
+        stateLabel.Text = ""; stateLabel.Visibility = Visibility.Collapsed;
+        answerVisible = false;
+        label.Visibility = Visibility.Collapsed;
+        if (popup.IsVisible) popup.Hide();
+    }
+    void ApplyStatus(string text)
+    {
+        bool hasStatus = !string.IsNullOrEmpty(text);
+        stateLabel.Text = text ?? "";
+        stateLabel.Visibility = hasStatus ? Visibility.Visible : Visibility.Collapsed;
+        label.Visibility = answerVisible ? Visibility.Visible : Visibility.Collapsed;
+        if (!answerVisible && !hasStatus)
+        {
+            if (popup.IsVisible) popup.Hide();
+            return;
+        }
+        if (!popup.IsVisible) popup.Show();
+        popup.UpdateLayout();
+        output.Reposition();
+    }
+    void ResetStatusForRequest(long seq)
+    {
+        if (seq != revision.Current) return;
+        CancelStatusTimer();
+        statusSeq = seq; stage = "capture"; uploadShownAt = 0;
+        ApplyStatus("");
+        ScheduleCaptureStatus(seq);
+    }
+    async void ScheduleCaptureStatus(long seq)
+    {
+        CancelStatusTimer();
+        var cts = new CancellationTokenSource();
+        statusTimer = cts;
+        try { await Task.Delay(160, cts.Token); }
+        catch (OperationCanceledException) { return; }
+        catch (ObjectDisposedException) { return; }
+        if (seq != revision.Current || seq != statusSeq || stage != "capture") return;
+        ApplyStatus("正在截图");
+    }
+    void BeginUpload(long seq)
+    {
+        if (seq != revision.Current) return;
+        CancelStatusTimer();
+        statusSeq = seq; stage = "upload"; uploadShownAt = Environment.TickCount64;
+        ApplyStatus("正在上传");
+    }
+    void MarkUploaded(long seq)
+    {
+        if (seq != revision.Current || seq != statusSeq || stage != "upload") return;
+        CancelStatusTimer();
+        stage = "think";
+        long wait = 280 - (Environment.TickCount64 - uploadShownAt);
+        if (wait <= 0) { ApplyStatus("思考中.."); return; }
+        var cts = new CancellationTokenSource();
+        statusTimer = cts;
+        _ = ShowThinkingLater(seq, cts, (int)wait);
+    }
+    async Task ShowThinkingLater(long seq, CancellationTokenSource cts, int delay)
+    {
+        try { await Task.Delay(delay, cts.Token); }
+        catch (OperationCanceledException) { return; }
+        catch (ObjectDisposedException) { return; }
+        if (seq != revision.Current || seq != statusSeq || stage != "think") return;
+        ApplyStatus("思考中..");
+    }
+    void SetThinkingNow(long seq)
+    {
+        if (seq != revision.Current || seq != statusSeq) return;
+        CancelStatusTimer();
+        stage = "think";
+        ApplyStatus("思考中..");
+    }
+    void ClearStatus(long seq)
+    {
+        if (seq == 0 || seq != statusSeq) return;
+        CancelStatusTimer();
+        statusSeq = 0; stage = "idle"; uploadShownAt = 0;
+        ApplyStatus("");
+    }
+    void ShowErrorStatus(long seq, string message)
+    {
+        if (seq != revision.Current) return;
+        CancelStatusTimer();
+        statusSeq = seq; stage = "error";
+        ApplyStatus(message);
+    }
+    void PostUploaded(long seq)
+    {
+        if (finishing || Dispatcher.HasShutdownStarted) return;
+        try { Dispatcher.BeginInvoke(new Action(() => MarkUploaded(seq))); } catch { }
+    }
+
+    // ---------- page monitoring ----------
+
     async void Tick(object? sender, EventArgs e)
     {
         try
@@ -286,8 +676,8 @@ public partial class MainWindow : Window
                 // through it; keep the answer only on the same bound page.
                 if (BoundWindowActive())
                 {
-                    if (popup.IsVisible && visibility.Protected(Environment.TickCount64)) return;
-                    if (!popup.IsVisible && sent.Length > 0 && !visibility.RequestObsolete(true, Environment.TickCount64)) return;
+                    if (answerVisible && popup.IsVisible && visibility.Protected(Environment.TickCount64)) return;
+                    if (!answerVisible && sent.Length > 0 && !visibility.RequestObsolete(true, Environment.TickCount64)) return;
                 }
                 if (active) { Invalidate(); active = false; }
                 Status.Text = "暂停读取。请返回原网页，若标题或位置改变请重新框选。"; return;
@@ -297,8 +687,8 @@ public partial class MainWindow : Window
             // The default centre can be inside the question. During change
             // detection only, ignore the pixels currently covered by our own
             // window. A changed frame must be recaptured with it hidden.
-            bool showing = popup.IsVisible;
-            if (showing && cleanFrame != null)
+            bool overlay = popup.IsVisible;
+            if (overlay && cleanFrame != null)
                 ScreenApi.IgnoreOverlay(bmp, cleanFrame, area, output.Bounds);
             var png = ScreenApi.Png(bmp);
             var hash = Convert.ToHexString(SHA256.HashData(png));
@@ -307,23 +697,26 @@ public partial class MainWindow : Window
             // frames. A gradual transition must not move the baseline.
             if (changed && cleanFrame != null && sent == previous && sent.Length > 0 &&
                 ScreenApi.SameExceptTint(cleanFrame, bmp)) changed = false;
-            if (showing && !visibility.ShouldRefresh(changed, Environment.TickCount64)) return;
-            if (!showing && sent.Length > 0 && !visibility.RequestObsolete(changed, Environment.TickCount64))
+            bool answerShown = answerVisible;
+            if (answerShown && !visibility.ShouldRefresh(changed, Environment.TickCount64)) return;
+            if (!answerShown && sent.Length > 0 && !visibility.RequestObsolete(changed, Environment.TickCount64))
                 return;
             if (changed)
             {
                 revision.Next(); cancel.Cancel(); cancel.Dispose(); cancel = new();
-                previous = showing ? "" : hash;
-                sent = ""; popup.Hide(); Status.Text = "等待题区稳定…"; return;
+                previous = answerShown ? "" : hash;
+                sent = ""; HideOverlay();
+                Status.Text = "等待题区稳定…"; return;
             }
             // With a tolerated tint, hash can differ even though this exact
             // page already has an outstanding request. Do not submit twice.
-            if (showing || reading || previous == sent) return;
+            if (answerShown || reading || previous == sent) return;
             cleanFrame?.Dispose();
             cleanFrame = (Drawing.Bitmap)bmp.Clone();
             sent = hash;
             visibility.BeginRequest();
             var seq = revision.Current; var mode = Mode.SelectedIndex; var selected = Kind.SelectedIndex;
+            ResetStatusForRequest(seq);
             Question? q = null;
             if (mode != 2)
             {
@@ -353,30 +746,111 @@ public partial class MainWindow : Window
                 finally { reading = false; }
             }
             if(!revision.Accept(seq)) return;
-            if(!Focused()) {sent=""; return;}
+            if(!Focused()) {sent=""; ClearStatus(seq); return;}
             var id = q == null ? hash : JsonSerializer.Serialize(q);
-            if (id == lastQuestion && current is { review_pending: false }) { Present(); return; }
+            if (id == lastQuestion && current is { review_pending: false }) { Present(); ClearStatus(seq); return; }
             lastQuestion = id; current = null;
             await Resolve(q, q == null ? Convert.ToBase64String(png) : null, seq, true);
         }
         catch (Exception ex) { Fail(ex.Message); }
     }
+
+    // ---------- manual capture ----------
+
+    async Task ManualCaptureAsync()
+    {
+        if (!manualRunning || target == IntPtr.Zero || area.IsEmpty) return;
+        long seq = 0;
+        try
+        {
+            revision.Next(); cancel.Cancel(); cancel.Dispose(); cancel = new();
+            previous = sent = lastQuestion = "";
+            seq = revision.Current;
+            visibility.BeginRequest();
+            CancelStatusTimer();
+            statusSeq = seq; stage = "capture"; uploadShownAt = 0;
+            // Keep the previous answer on screen; only clear the status line.
+            ApplyStatus("");
+            bool overlap = answerVisible && popup.IsVisible && output.Handle != IntPtr.Zero && Intersects(area, output.Bounds);
+            if (overlap) { popup.Hide(); await Task.Delay(55); }
+            Drawing.Bitmap bmp;
+            try { bmp = ScreenApi.Grab(area); }
+            finally
+            {
+                if (overlap && answerVisible && seq == revision.Current) ApplyStatus("");
+            }
+            using (bmp)
+            {
+                if (!revision.Accept(seq)) return;
+                cleanFrame?.Dispose();
+                cleanFrame = (Drawing.Bitmap)bmp.Clone();
+                ScheduleCaptureStatus(seq);
+                var mode = Mode.SelectedIndex; var selected = Kind.SelectedIndex;
+                Question? q = null;
+                if (mode != 2)
+                {
+                    reading = true;
+                    try
+                    {
+                        if (mode == 0)
+                        {
+                            try
+                            {
+                                var a = area; var h = target;
+                                string text = await Task.Run(() => ScreenApi.VisibleText(h, a)).WaitAsync(TimeSpan.FromMilliseconds(1300));
+                                if (!revision.Accept(seq)) return;
+                                q = Question.Parse(text, selected);
+                            }
+                            catch (Exception) { q = null; }
+                        }
+                        if (q == null)
+                        {
+                            var clone = (Drawing.Bitmap)bmp.Clone();
+                            var text = await Task.Run(() => { using (clone) return ocr.Value.Read(clone); });
+                            if (!revision.Accept(seq)) return;
+                            q = Question.ParseOcr(text, selected);
+                        }
+                    }
+                    finally { reading = false; }
+                }
+                if (!revision.Accept(seq)) return;
+                var image = q == null ? Convert.ToBase64String(ScreenApi.Png(bmp)) : null;
+                await Resolve(q, image, seq, false, preserve: true);
+            }
+        }
+        catch (Exception ex)
+        {
+            if (seq == revision.Current && manualRunning)
+            {
+                ClearStatus(seq);
+                Status.Text = ex.Message;
+                ShowErrorStatus(seq, "识别失败，请重试");
+            }
+        }
+    }
+    static bool Intersects(Drawing.Rectangle a, Drawing.Rectangle b) =>
+        !Drawing.Rectangle.Intersect(a, b).IsEmpty;
+
     async void Submit(object sender, RoutedEventArgs e)
     {
         Stop();
         try { var q = Question.Parse(Manual.Text, Kind.SelectedIndex); await Resolve(q, null, revision.Current, false); }
         catch (Exception ex) { Status.Text = ex.Message; }
     }
-    async Task Resolve(Question? question, string? image, long seq, bool auto)
+    async Task Resolve(Question? question, string? image, long seq, bool auto, bool preserve = false)
     {
         if (Bank.SelectedItem is not BankItem item) { Status.Text = "请先选择科目"; return; }
         Status.Text = image == null ? "查询中…" : "正在识别截图并查询答案…";
+        BeginUpload(seq);
         var token = cancel.Token;
+        var model = SelectedModel();
+        var effort = SelectedEffort();
         bool displayed = false;
         var copy = AnswerCopy.Outcome.Skipped;
         try
         {
-            await foreach (var r in AnswerFeed.Read(http, item.id, question, image, token))
+            await foreach (var r in AnswerFeed.Read(http, item.id, question, image, token, model, effort,
+                () => PostUploaded(seq)))
             {
                 if (!revision.Accept(seq)) return;
                 if (auto && !await CanShow(seq, token)) return;
@@ -384,6 +858,7 @@ public partial class MainWindow : Window
                 current = r;
                 Present();
                 if (!revision.Accept(seq)) return;
+                if (r.review_pending) SetThinkingNow(seq); else ClearStatus(seq);
                 if (!displayed)
                     copy = AnswerCopy.TryCopy(r, AutoCopyShort.IsChecked == true, WriteAnswer);
                 if (copy == AnswerCopy.Outcome.Copied)
@@ -392,14 +867,22 @@ public partial class MainWindow : Window
                     Status.Text = "剪贴板不可用，答案仍在悬浮窗中。可稍后重新查询。";
                 displayed = true;
             }
+            if (revision.Accept(seq)) ClearStatus(seq);
         }
         catch (Exception ex)
         {
             if (!revision.Accept(seq)) return;
+            ClearStatus(seq);
             if (displayed && ex is IOException or HttpRequestException or OperationCanceledException or JsonException)
             {
                 if (current != null) current = current with { review_pending = false };
                 Status.Text = "AI 复核中断，保留题库答案。";
+                return;
+            }
+            if (preserve)
+            {
+                Status.Text = ex is OperationCanceledException ? "连接超时" : ex.Message;
+                ShowErrorStatus(seq, "查询失败，请重试");
                 return;
             }
             Fail(ex is OperationCanceledException ? "连接超时" : ex.Message);
@@ -424,9 +907,10 @@ public partial class MainWindow : Window
             }
             if (attempt < 8) await Task.Delay(160, token);
         }
-        if (revision.Accept(seq) && !popup.IsVisible)
+        if (revision.Accept(seq) && !answerVisible)
         {
             sent = "";
+            ClearStatus(seq);
             Status.Text = "题区已变化，等待重新识别。";
         }
         return false;
@@ -451,8 +935,10 @@ public partial class MainWindow : Window
         popup.Background = new SolidColorBrush(Color.FromArgb((byte)(255 * OpacitySlider.Value / 100), 255, 255, 255));
         string source = current.review_pending ? "题库 · AI 复核中" : current.Disagrees ? "题库与 AI 不同" : current.answers_match == true ? "题库与 AI 一致" : current.source;
         Status.Text = "答案来源 · " + source + (current.options_from_bank ? "　字母按题库顺序，请核对选项文字。" : "　拖动文字调整位置。");
-        bool opening = !popup.IsVisible;
-        if (opening) popup.Show();
+        bool opening = !answerVisible || !popup.IsVisible;
+        answerVisible = true;
+        label.Visibility = Visibility.Visible;
+        if (!popup.IsVisible) popup.Show();
         popup.UpdateLayout();
         output.Reposition();
         if (opening) visibility.Shown(Environment.TickCount64);

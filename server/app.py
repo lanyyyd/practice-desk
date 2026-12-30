@@ -28,6 +28,7 @@ HOME = Path(os.getenv("PRACTICE_HOME", ROOT / "data"))
 DEFAULT = dict(
     base="https://api.openai.com/v1",
     model="",
+    models=[],
     key="",
     vision=False,
     json_mode=False,
@@ -122,6 +123,7 @@ def init():
             raise
     row = one("select secret from settings where id=1")
     config = DEFAULT | (json.loads(cipher.decrypt(row[0])) if row else {})
+    config["models"] = list(config.get("models") or [])
     # Older installations persisted the then-default prompt with the key.
     # Leave custom prompts intact and upgrade only an exact default.
     if config["extract"] == V014_EXTRACT:
@@ -303,10 +305,10 @@ def lookup(bank, q):
     )
 
 
-async def work(bank, q, name, compare):
+async def work(bank, q, name, compare, cfg):
     async with gate:
         event(name, bank, "解题")
-        result = await model.solve(config, q)
+        result = await model.solve(cfg, q)
         # Only complete new questions can be stored. An import made while AI
         # was answering takes precedence and is compared like any other hit.
         imported = False
@@ -365,11 +367,64 @@ async def review_stream(hit, task, u, bank):
     yield line(bank_response(hit, ai))
 
 
+def allowed_models():
+    if not config.get("key"):
+        return []
+    models = []
+    for name in config.get("models") or []:
+        name = str(name).strip()
+        if name and name not in models:
+            models.append(name)
+    name = (config.get("model") or "").strip()
+    if name and name not in models:
+        models.insert(0, name)
+    return models
+
+
+@api.get("/api/models")
+async def list_models(u=Depends(user)):
+    return dict(
+        models=allowed_models(),
+        default=config.get("model") or "",
+        configured=bool(config.get("key")),
+        efforts=list(model.EFFORTS),
+        default_effort=model.DEFAULT_EFFORT,
+    )
+
+
+class ModelLookup(BaseModel):
+    base: str = Field("", max_length=500)
+    key: str = Field("", max_length=4096)
+
+
+@api.post("/api/admin/models")
+async def fetch_models(d: ModelLookup, u=Depends(admin)):
+    base = d.base.strip() or config["base"]
+    key = d.key.strip()
+    if not key:
+        if base != config["base"]:
+            raise HTTPException(400, "更改地址时请填写 API Key")
+        key = config.get("key") or ""
+    if not key:
+        raise HTTPException(400, "请填写 API Key")
+    try:
+        await asyncio.to_thread(model.check_url, base)
+    except (ValueError, OSError):
+        raise HTTPException(400, "请填写有效的 HTTPS 公网接口地址")
+    return {
+        "models": await model.list_models(
+            base, key, max(5, min(int(config.get("timeout", 40)), 25))
+        )
+    }
+
+
 class Query(BaseModel):
     progressive: bool = False
     bank: int
     question: Question | StemQuery | None = None
     image: str | None = Field(None, max_length=5800000)
+    model: str | None = Field(None, max_length=200)
+    effort: str | None = Field(None, max_length=20)
 
 
 @api.post("/api/resolve")
@@ -379,6 +434,13 @@ async def resolve(d: Query, u=Depends(user)):
         raise HTTPException(403, "题库不存在或已停用")
     if bool(d.image) == bool(d.question):
         raise HTTPException(422, "须提供图片或题目中的一种")
+    chosen = (d.model or "").strip()
+    if config["key"] and chosen and chosen not in allowed_models():
+        raise HTTPException(422, "所选模型不可用，请刷新模型列表")
+    effort = (d.effort or "").strip().lower() or model.DEFAULT_EFFORT
+    if effort not in model.EFFORTS:
+        raise HTTPException(422, "思考强度不可用，仅支持 low、high、max")
+    cfg = config | {"model": chosen or config["model"], "effort": effort}
     start = time.monotonic()
     name = u["name"]
     try:
@@ -386,7 +448,7 @@ async def resolve(d: Query, u=Depends(user)):
         if d.image:
             async with gate:
                 event(name, bank, "识图")
-                q = await model.extract(config, d.image)
+                q = await model.extract(cfg, d.image)
         hit = lookup(bank, q)
         if not hit and isinstance(q, StemQuery):
             raise HTTPException(422, "未匹配到题库，请补充题干或完整选项")
@@ -397,12 +459,14 @@ async def resolve(d: Query, u=Depends(user)):
         source = "题库" if hit else "AI"
         ai = None
         if config["key"]:
-            k = (bank, fingerprint(target))
+            k = (bank, fingerprint(target), cfg["model"], cfg["effort"])
             if k in jobs:
                 if not hit:
                     source = "合并"
             else:
-                t = jobs[k] = asyncio.create_task(work(bank, target, name, bool(hit)))
+                t = jobs[k] = asyncio.create_task(
+                    work(bank, target, name, bool(hit), cfg)
+                )
                 t.add_done_callback(lambda t: finished(k, t))
             if d.progressive and hit:
                 await user("Bearer " + u["token"])
@@ -507,6 +571,7 @@ class Settings(BaseModel):
     key: str = Field("", max_length=4096)
     base: str = Field(max_length=500)
     model: str = Field(min_length=1, max_length=200)
+    models: list[str] = Field(default_factory=list, max_length=60)
     vision: bool
     json_mode: bool
     timeout: int = Field(ge=5, le=90)
@@ -525,6 +590,16 @@ async def settings(d: Settings, u=Depends(admin)):
     if not d.key and d.base != config["base"]:
         raise HTTPException(400, "更改地址时请重新输入密钥")
     c = d.model_dump()
+    models = []
+    for name in c.get("models") or []:
+        name = str(name).strip()
+        if not name or len(name) > 200:
+            raise HTTPException(422, "模型名无效")
+        if name not in models:
+            models.append(name)
+    if c["model"] not in models:
+        models.insert(0, c["model"])
+    c["models"] = models
     c["key"] = c["key"] or config["key"]
     write(
         "insert or replace into settings values (1,?)",

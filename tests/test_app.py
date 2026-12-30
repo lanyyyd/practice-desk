@@ -265,6 +265,29 @@ def test_provider_protocol(monkeypatch):
     assert r["answers"] == ["北京"]
 
 
+def test_provider_reasoning_effort_defaults_and_values(monkeypatch):
+    monkeypatch.setattr(model, "check_url", lambda u: None)
+    seen = []
+
+    async def post(self, url, json, headers):
+        seen.append(json.get("reasoning_effort"))
+        return httpx.Response(
+            200,
+            request=httpx.Request("POST", url),
+            json={"choices": [{"message": {"content": '{"answers":["北京"]}'}}]},
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    q = Question(type="single", stem="首都", options=["北京", "南京"])
+    base = dict(app.DEFAULT, base="https://example.com/v1", key="test", model="demo")
+    asyncio.run(model.solve(base, q))
+    for effort in ("low", "high", "max"):
+        asyncio.run(model.solve(dict(base, effort=effort), q))
+    assert seen == ["low", "low", "high", "max"]
+    with pytest.raises(Exception):
+        asyncio.run(model.solve(dict(base, effort="medium"), q))
+
+
 def test_upgrade_legacy_database(tmp_path, monkeypatch):
 
     monkeypatch.setattr(app, "HOME", tmp_path)
@@ -720,3 +743,155 @@ def test_progressive_no_bank_answer_keeps_single_response(client, monkeypatch):
     assert r.json()["answers"] == ["甲"] and r.json()["source"] == "AI"
     data["question"] = dict(type="stem", stem="不存在的片段")
     assert client.post("/api/resolve", json=data).status_code == 422
+
+
+def test_fetch_and_list_selectable_models(client, monkeypatch):
+    monkeypatch.setattr(model, "check_url", lambda url: None)
+    seen = {}
+
+    async def fake_models(base, key, timeout=20):
+        seen.update(base=base, key=key)
+        return ["model-a", "model-b"]
+
+    monkeypatch.setattr(model, "list_models", fake_models)
+    r = client.post(
+        "/api/admin/models",
+        json={"base": "https://provider.example/v1", "key": "sk-new"},
+    )
+    assert r.status_code == 200 and r.json()["models"] == ["model-a", "model-b"]
+    assert seen == {"base": "https://provider.example/v1", "key": "sk-new"}
+    assert (
+        client.post(
+            "/api/admin/models",
+            json={"base": "https://other.example/v1", "key": ""},
+        ).status_code
+        == 400
+    )
+    cfg = dict(
+        app.DEFAULT,
+        key="sk-existing",
+        base="https://provider.example/v1",
+        model="model-a",
+        models=["model-a", "model-b"],
+    )
+    assert client.post("/api/config", json=cfg).status_code == 200
+    assert client.get("/api/models").json() == {
+        "models": ["model-a", "model-b"],
+        "default": "model-a",
+        "configured": True,
+        "efforts": ["low", "high", "max"],
+        "default_effort": "low",
+    }
+    client.post(
+        "/api/users",
+        json=dict(name="alice", password="1234567", new=True),
+    )
+    h = auth(client, "alice", "1234567")
+    assert client.get("/api/models", headers=h).json()["models"] == [
+        "model-a",
+        "model-b",
+    ]
+    assert client.post("/api/admin/models", headers=h, json={}).status_code == 403
+    # The default model is always selectable even if omitted from models.
+    cfg["model"] = "model-c"
+    cfg["models"] = ["model-a"]
+    assert client.post("/api/config", json=cfg).status_code == 200
+    assert client.get("/api/models").json()["models"] == ["model-c", "model-a"]
+
+
+def test_resolve_uses_selected_model_without_merging_across_models(
+    client, monkeypatch
+):
+    calls = []
+
+    async def solve(c, q):
+        calls.append(c["model"])
+        await asyncio.sleep(0.05)
+        return dict(answers=["甲"], explanation="")
+
+    monkeypatch.setattr(model, "solve", solve)
+    monkeypatch.setitem(app.config, "key", "test")
+    monkeypatch.setitem(app.config, "model", "model-a")
+    monkeypatch.setitem(app.config, "models", ["model-a", "model-b"])
+    q = dict(type="single", stem="跨模型并发题", options=["甲", "乙"])
+    bad = client.post(
+        "/api/resolve", json=dict(bank=1, question=dict(q, stem="不允许的模型"), model="unknown")
+    )
+    assert bad.status_code == 422
+
+    async def concurrent():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app.api),
+            base_url="http://test",
+            headers=client.headers,
+        ) as c:
+            replies = await asyncio.gather(
+                c.post("/api/resolve", json=dict(bank=1, question=q, model="model-a")),
+                c.post("/api/resolve", json=dict(bank=1, question=q, model="model-b")),
+            )
+            assert all(r.status_code == 200 for r in replies)
+            assert all(r.json()["answers"] == ["甲"] for r in replies)
+
+    asyncio.run(concurrent())
+    assert sorted(calls) == ["model-a", "model-b"]
+    # Omitting model follows the configured default.
+    r = client.post("/api/resolve", json=dict(bank=1, question=q))
+    assert r.status_code == 200 and calls[-1] == "model-a"
+
+
+def test_resolve_reasoning_effort_default_validation_and_jobs(client, monkeypatch):
+    calls = []
+
+    async def solve(c, q):
+        calls.append((c["model"], c["effort"]))
+        await asyncio.sleep(0.05)
+        return dict(answers=["甲"], explanation="")
+
+    monkeypatch.setattr(model, "solve", solve)
+    monkeypatch.setitem(app.config, "key", "test")
+    monkeypatch.setitem(app.config, "model", "model-a")
+    monkeypatch.setitem(app.config, "models", ["model-a", "model-b"])
+    q = dict(type="single", stem="思考强度并发题", options=["甲", "乙"])
+    for bad in ("medium", "none", "xhigh"):
+        r = client.post(
+            "/api/resolve", json=dict(bank=1, question=dict(q, stem="思考强度坏值"), effort=bad)
+        )
+        assert r.status_code == 422
+
+    async def concurrent():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app.api),
+            base_url="http://test",
+            headers=client.headers,
+        ) as c:
+            replies = await asyncio.gather(
+                c.post("/api/resolve", json=dict(bank=1, question=q)),
+                c.post("/api/resolve", json=dict(bank=1, question=q, effort="low")),
+                c.post("/api/resolve", json=dict(bank=1, question=q, effort="high")),
+                c.post("/api/resolve", json=dict(bank=1, question=q, effort="MAX")),
+            )
+            assert all(r.status_code == 200 for r in replies)
+            assert all(r.json()["answers"] == ["甲"] for r in replies)
+
+    asyncio.run(concurrent())
+    # Default and explicit low share a job; high and max solve separately.
+    assert sorted(calls) == [
+        ("model-a", "high"),
+        ("model-a", "low"),
+        ("model-a", "max"),
+    ]
+    # The same effort set applies to every selectable model.
+    r = client.post(
+        "/api/resolve",
+        json=dict(bank=1, question=dict(q, stem="思考强度第二模型"), model="model-b", effort="max"),
+    )
+    assert r.status_code == 200 and calls[-1] == ("model-b", "max")
+
+
+def test_models_list_opens_efforts_for_every_model(client, monkeypatch):
+    monkeypatch.setitem(app.config, "key", "sk-existing")
+    monkeypatch.setitem(app.config, "model", "model-a")
+    monkeypatch.setitem(app.config, "models", ["model-a", "model-b"])
+    r = client.get("/api/models").json()
+    assert r["models"] == ["model-a", "model-b"]
+    assert r["efforts"] == ["low", "high", "max"] and r["default_effort"] == "low"

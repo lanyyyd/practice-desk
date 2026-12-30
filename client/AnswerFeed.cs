@@ -3,7 +3,9 @@ using System.Threading.Tasks;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
@@ -16,6 +18,43 @@ internal static class AnswerFeed
     // The API enforces a Content-Length limit, including on direct localhost connections.
     public static StringContent Json(object body) =>
         new(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+
+    // Serializes the request directly to the network stream and reports when the
+    // body has been handed off, so the overlay can switch from upload to waiting.
+    sealed class JsonRequestContent : HttpContent
+    {
+        readonly byte[] data;
+        readonly Action? uploaded;
+        int notified;
+
+        public JsonRequestContent(object body, Action? uploaded)
+        {
+            data = JsonSerializer.SerializeToUtf8Bytes(body);
+            this.uploaded = uploaded;
+            Headers.ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
+            Headers.ContentLength = data.Length;
+        }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            SerializeToStreamAsync(stream, context, CancellationToken.None);
+
+        protected override async Task SerializeToStreamAsync(
+            Stream stream, TransportContext? context, CancellationToken cancellationToken)
+        {
+            await stream.WriteAsync(data, cancellationToken).ConfigureAwait(false);
+            await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+            if (Interlocked.Exchange(ref notified, 1) == 0)
+            {
+                try { uploaded?.Invoke(); } catch { }
+            }
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = data.Length;
+            return true;
+        }
+    }
 
     public static async Task CheckResponse(HttpResponseMessage response, CancellationToken token)
     {
@@ -31,14 +70,24 @@ internal static class AnswerFeed
     }
 
     public static async IAsyncEnumerable<Result> Read(HttpClient http, int bank, Question? question,
-        string? image, [EnumeratorCancellation] CancellationToken token)
+        string? image, [EnumeratorCancellation] CancellationToken token,
+        string? model = null, string? effort = null, Action? uploaded = null)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(http.Timeout);
         var ct = deadline.Token;
+        var body = new Dictionary<string, object?>
+        {
+            ["bank"] = bank,
+            ["question"] = question,
+            ["image"] = image,
+            ["progressive"] = true,
+        };
+        if (!string.IsNullOrWhiteSpace(model)) body["model"] = model;
+        if (!string.IsNullOrWhiteSpace(effort)) body["effort"] = effort;
         using var request = new HttpRequestMessage(HttpMethod.Post, "api/resolve")
         {
-            Content = Json(new { bank, question, image, progressive = true })
+            Content = new JsonRequestContent(body, uploaded)
         };
         using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
         await CheckResponse(response, ct);

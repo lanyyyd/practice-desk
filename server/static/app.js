@@ -330,41 +330,98 @@ function agent() {
 }
 function config() {
   let c = state.settings;
+  let available = [
+    ...new Set([...(c.models || []), c.model].filter(Boolean)),
+  ];
+  let selected = new Set(
+    (c.models && c.models.length ? c.models : [c.model]).filter(Boolean),
+  );
+  const modelPicks = () =>
+    available.length
+      ? '<div class="models">' +
+        available
+          .map(
+            (m) =>
+              '<label><input type="checkbox" class="modelPick" value="' +
+              esc(m) +
+              '"' +
+              (selected.has(m) ? " checked" : "") +
+              "> " +
+              esc(m) +
+              "</label>",
+          )
+          .join("") +
+        "</div>"
+      : '<p class="dim">填写 Base URL 和 API Key 后点击「获取模型列表」，再勾选允许客户端切换的模型。</p>';
   $("body").innerHTML =
-    '<article><h2>OpenAI 兼容接口</h2><p>Base URL 需包含版本路径，例如 https://api.openai.com/v1。模型配置仅保存在服务端。</p><form id="cfg">' +
-    Object.entries({
-      base: "Base URL",
-      model: "模型名",
-      key: state.configured ? "API Key · 留空保留原密钥" : "API Key",
-      timeout: "超时秒数（5–90）",
-      parallel: "并发上限（1–8）",
-    })
-      .map(
-        ([id, label]) =>
-          "<label>" +
-          label +
-          '<input id="' +
-          id +
-          '" type="' +
-          (id === "key" ? "password" : "text") +
-          '" value="' +
-          esc(c[id]) +
-          '" autocomplete="off"></label>',
-      )
-      .join("") +
+    '<article><h2>OpenAI 兼容接口</h2><p>Base URL 需包含版本路径，例如 https://api.openai.com/v1。模型配置仅保存在服务端，客户端只能切换下方勾选的模型。</p><form id="cfg">' +
+    '<label>Base URL<input id="base" type="text" value="' +
+    esc(c.base) +
+    '" autocomplete="off"></label>' +
+    '<label>API Key<input id="key" type="password" value="" placeholder="' +
+    (state.configured ? "已保存，留空保留原密钥" : "填写 API Key") +
+    '" autocomplete="off"></label>' +
+    '<div class="row"><button type="button" id="fetchModels">获取模型列表</button><small id="fetchHint">使用上方地址和密钥读取 /models，不会自动保存</small></div>' +
+    '<label>默认模型<input id="model" type="text" value="' +
+    esc(c.model) +
+    '" autocomplete="off"></label>' +
+    '<div id="modelPicks">' +
+    modelPicks() +
+    '</div><small style="display:block;margin:-8px 0 14px">勾选的模型都会在客户端开放思考强度 low、high、max，默认使用 low。</small>' +
     '<div class="row">' +
     check("vision", "允许上传题区图片", c.vision) +
     check("json_mode", "使用 JSON Object 模式", c.json_mode) +
-    '</div><label>识图指令<textarea id="extract">' +
+    '</div><label>超时秒数（5–90）<input id="timeout" type="text" value="' +
+    esc(c.timeout) +
+    '" autocomplete="off"></label><label>并发上限（1–8）<input id="parallel" type="text" value="' +
+    esc(c.parallel) +
+    '" autocomplete="off"></label><label>识图指令<textarea id="extract">' +
     esc(c.extract) +
     '</textarea></label><label>解题指令<textarea id="solve">' +
     esc(c.solve) +
     '</textarea></label><div class="row"><button class="primary">保存配置</button><button type="button" id="text">测试文字</button><button type="button" id="image">测试识图</button></div><small>测试使用已保存的配置，会调用真实模型。</small></form></article>';
+  $("modelPicks").onchange = (e) => {
+    if (!e.target.classList.contains("modelPick")) return;
+    const m = e.target.value;
+    if (e.target.checked) selected.add(m);
+    else selected.delete(m);
+  };
+  $("fetchModels").onclick = run(async () => {
+    $("fetchModels").disabled = true;
+    try {
+      const d = await api("admin/models", {
+        base: $("base").value.trim(),
+        key: $("key").value,
+      });
+      const list = d.models || [];
+      for (const m of list) {
+        if (!available.includes(m)) available.push(m);
+        selected.add(m);
+      }
+      if (!$("model").value.trim() && list.length) $("model").value = list[0];
+      $("modelPicks").innerHTML = modelPicks();
+      say("已获取 " + list.length + " 个模型，请勾选允许客户端切换的模型并保存配置");
+    } finally {
+      $("fetchModels").disabled = false;
+    }
+  });
   $("cfg").onsubmit = run(async () => {
-    let d = {};
-    for (const k of [...Object.keys(c), "key"])
-      d[k] = typeof c[k] === "boolean" ? $(k).checked : $(k).value;
-    await api("config", d);
+    const def = $("model").value.trim();
+    const models = [...$("modelPicks").querySelectorAll(".modelPick:checked")]
+      .map((x) => x.value);
+    if (def && !models.includes(def)) models.unshift(def);
+    await api("config", {
+      base: $("base").value,
+      key: $("key").value,
+      model: def,
+      models,
+      vision: $("vision").checked,
+      json_mode: $("json_mode").checked,
+      timeout: $("timeout").value,
+      parallel: $("parallel").value,
+      extract: $("extract").value,
+      solve: $("solve").value,
+    });
     await load(page);
     say("模型配置已保存");
   });
@@ -375,6 +432,7 @@ function config() {
       ),
     );
 }
+
 function practice() {
   $("body").innerHTML =
     '<p><a href="/static/demo.html" target="_blank">打开模拟练习页 ↗</a></p><article><form id="try"><div class="row"><select id="bank">' +
