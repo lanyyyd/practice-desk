@@ -99,15 +99,20 @@ async def extract(c, image):
             },
         ],
     )
-    if (
-        isinstance(value, dict)
-        and value.get("type") in ("stem", "single", "multi")
-        and not value.get("options")
-    ):
-        return StemQuery.model_validate(value)
-    if not isinstance(value, dict) or value.get("complete") is not True:
-        raise HTTPException(422, "识图结果不完整，请重新框选")
-    return Question.model_validate(value)
+    try:
+        if (
+            isinstance(value, dict)
+            and value.get("type") in ("stem", "single", "multi")
+            and not value.get("options")
+        ):
+            return StemQuery.model_validate(value)
+        if not isinstance(value, dict) or value.get("complete") is not True:
+            raise HTTPException(422, "截图内未包含题目")
+        return Question.model_validate(value)
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(422, "截图内未包含题目") from None
 
 
 def option_answer(q, value):

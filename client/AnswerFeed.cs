@@ -13,6 +13,12 @@ using System.Threading;
 
 namespace Desk;
 
+public sealed class ApiException : Exception
+{
+    public int Status { get; }
+    public ApiException(string message, int status) : base(message) { Status = status; }
+}
+
 internal static class AnswerFeed
 {
     // The API enforces a Content-Length limit, including on direct localhost connections.
@@ -64,7 +70,7 @@ internal static class AnswerFeed
         {
             using var json = JsonDocument.Parse(text);
             if (json.RootElement.TryGetProperty("detail", out var detail))
-                throw new InvalidOperationException(detail.ToString());
+                throw new ApiException(detail.ToString(), (int)response.StatusCode);
         }
         throw new HttpRequestException("服务器返回 " + (int)response.StatusCode);
     }

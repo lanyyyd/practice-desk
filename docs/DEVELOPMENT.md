@@ -5,13 +5,13 @@
 - server/matching.py 在指纹未命中时遍历所选科目。比较规范化后的完整题干、连续子串与少量识别误差。片段至少保留 4 个有效字符，其中至少 2 个在套话以外。优先完整、覆盖更高的匹配，保护数值、符号和否定词。候选同分且答案或选项不同会提示补充题面。
 - server/model.py 支持 OpenAI 兼容 Chat Completions 和图片 data URL。识图与解题分开调用，识图仅转录题面。图片在内存重新编码，无持久截图。自有服务不会控制外部供应商的保存策略。
 - server/static 为原生 HTML、CSS、JavaScript，无打包依赖。管理接口仅对 admin 开放。脚本通过 Bearer 令牌访问，不将令牌写入本地存储。
-- client 为 .NET 10 WPF，使用 WinForms 框选、Windows UI Automation 和 ONNX Runtime。题区内容变化会立即使之前的结果失效，两帧相同再读取，回显前再次检查画面、窗口和版本。首次登录后使用服务端返回的题库 ID。悬浮窗由独立文字层和状态层组成，状态依次为“正在截图”“正在上传”“思考中..”；上传完成由自定义 HttpContent 写流回调触发。手动模式通过 RegisterHotKey 注册全局快捷键，只按需截取预设区域，不运行画面监测计时器，旧答案保留到新结果替换。
+- client 为 .NET 10 WPF，使用 WinForms 框选、Windows UI Automation 和 ONNX Runtime。题区内容变化会立即使之前的结果失效，两帧相同再读取，回显前再次检查画面、窗口和版本。首次登录后使用服务端返回的题库 ID。悬浮窗由独立文字层和状态层组成，状态层颜色跟随答案文字颜色，状态依次为“正在截图”“正在上传”“思考中..”；上传完成由自定义 HttpContent 写流回调触发。自动模式优先本地 OCR，失败后再用 UI Automation 文本；OCR 命中题库时先展示题库答案并等待 NDJSON 第二行 AI 复核结果。AI 识图返回 422「截图内未包含题目」时只显示状态提示并保持监测，不触发 Fail。暂停按钮在暂停后切换为“继续”，再次点击按原触发方式恢复。手动模式通过 RegisterHotKey 注册全局快捷键，只按需截取预设区域，不运行画面监测计时器，旧答案保留到新结果替换。
 - POST /api/login 接收 name、password。GET /api/banks 列出可用科目。GET /api/models 返回管理员预设、允许客户端切换的模型列表与默认模型，并返回所有模型开放思考强度 `efforts`（`low`、`high`、`max`）与 `default_effort`（`low`）。POST /api/resolve 接收 bank 与 question 或 image，后两者二选一；可选 model 字段须属于预设模型列表，否则返回 422；可选 effort 字段须为 low、high、max 之一（大小写不敏感），省略或留空按 low 处理，其他值返回 422。question 字段为 type、stem、options、blanks、complete。image 为 PNG 或 JPEG 的 Base64 字符串。HTTP 请求直接等待共享任务，无需单独轮询；相同题目按所选模型与思考强度分别合并，不同模型或不同强度不会互相复用答案。
 - 账号注册、停用和密码修改使用 /api/users。题库编辑、检索和下架分别为 /api/bank、/api/questions 和 /api/remove/{id}。/api/config 保存配置，models 字段为客户端可选模型列表。/api/admin/models 使用表单中的 Base URL 和 API Key 请求提供商 /models，返回可选模型供后台勾选，不落库。/api/test/text 和 /api/test/vision 测试真实提供商。
 
 ## 查询入参和答案比较
 
-可向 `POST /api/resolve` 发送 `{"bank":1,"question":{"type":"stem","stem":"中国的首都"}}`。省略 type 或使用无选项的 single、multi 也支持片段查询。查询片段未命中时返回 422，不直接将片段发给模型或保存为新题。完整题目未命中仍可按原流程解题和入库。
+可向 `POST /api/resolve` 发送 `{"bank":1,"question":{"type":"stem","stem":"中国的首都"}}`。省略 type 或使用无选项的 single、multi 也支持片段查询。查询片段未命中时返回 422，不直接将片段发给模型或保存为新题。图片请求若识图结果不完整、无有效题干或仅有的题干片段未命中题库，统一返回 422 且 detail 为“截图内未包含题目”，桌面端据此在悬浮窗提示并继续监测；文字片段未命中仍返回“未匹配到题库，请补充题干或完整选项”。完整题目未命中仍可按原流程解题和入库。
 
 响应继续提供 question、answers、source 和 explanation，命中时是题库内容。若 options_from_bank 为 true，返回的选项为题库顺序。配置模型后，服务端只发送完整题面供 AI 复核。成功时增加 ai_answers、ai_explanation 和 answers_match。复核不会写入或纠正题库。选择题先按选项原文映射到页面顺序，判断题统一真值，填空按空位逐项比对，简答仅忽略排版与句末标点的部分差异。没有有效的复核结果时不返回这些 AI 字段。
 

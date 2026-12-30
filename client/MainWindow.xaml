@@ -41,15 +41,15 @@
    <StackPanel Grid.Column="1"><TextBlock Text="思考强度"/><ComboBox x:Name="Effort" SelectionChanged="EffortChanged"/></StackPanel>
   </Grid>
   <UniformGrid Columns="2">
-   <StackPanel><TextBlock Text="识别方式"/><ComboBox x:Name="Mode" SelectedIndex="0" SelectionChanged="Changed"><ComboBoxItem>自动 · 文本优先</ComboBoxItem><ComboBoxItem>本地 OCR</ComboBoxItem><ComboBoxItem>AI 直接识图</ComboBoxItem></ComboBox></StackPanel>
+   <StackPanel><TextBlock Text="识别方式"/><ComboBox x:Name="Mode" SelectedIndex="0" SelectionChanged="Changed"><ComboBoxItem>自动 · OCR优先</ComboBoxItem><ComboBoxItem>本地 OCR</ComboBoxItem><ComboBoxItem>AI 直接识图</ComboBoxItem></ComboBox></StackPanel>
    <StackPanel><TextBlock Text="题型"/><ComboBox x:Name="Kind" SelectedIndex="0" SelectionChanged="Changed"><ComboBoxItem>自动判断</ComboBoxItem><ComboBoxItem>单选题</ComboBoxItem><ComboBoxItem>多选题</ComboBoxItem><ComboBoxItem>判断题</ComboBoxItem><ComboBoxItem>填空题</ComboBoxItem><ComboBoxItem>简答题</ComboBoxItem></ComboBox></StackPanel>
   </UniformGrid>
   <UniformGrid Columns="2">
    <StackPanel><TextBlock Text="触发方式"/><ComboBox x:Name="Trigger" SelectedIndex="0" SelectionChanged="Changed"><ComboBoxItem>自动监测</ComboBoxItem><ComboBoxItem>手动 · 快捷键</ComboBoxItem></ComboBox></StackPanel>
    <StackPanel><TextBlock Text="截图快捷键"/><TextBox x:Name="Hotkey" Text="F8" IsReadOnly="True" IsReadOnlyCaretVisible="False" Cursor="Hand" HorizontalContentAlignment="Center" ToolTip="点击后按下组合键，例如 F8 或 Ctrl+Alt+Q" PreviewKeyDown="RecordHotkey"/></StackPanel>
   </UniformGrid>
-  <WrapPanel><Button Content="框选并开始" Click="SelectArea" Background="#08766F" Foreground="White"/><Button Content="暂停" Click="Pause"/><Button Content="重新识别" Click="Retry"/><Button Content="模拟页" Click="Demo"/></WrapPanel>
-  <TextBlock Margin="0,7,0,0" FontSize="12" Foreground="#607688" Text="自动模式监测选区变化；手动模式先框选区域，之后按快捷键才截图，旧答案保留到新答案出现。可只框题干片段，带齐选项才能按页面顺序显示字母。切换窗口后会暂停自动读取。"/>
+  <WrapPanel><Button Content="框选并开始" Click="SelectArea" Background="#08766F" Foreground="White"/><Button x:Name="PauseButton" Content="暂停" Click="Pause"/><Button Content="重新识别" Click="Retry"/><Button Content="模拟页" Click="Demo"/></WrapPanel>
+  <TextBlock Margin="0,7,0,0" FontSize="12" Foreground="#607688" Text="自动模式监测选区变化，OCR 优先识别；手动模式先框选区域，之后按快捷键才截图，旧答案保留到新答案出现。可只框题干片段，带齐选项才能按页面顺序显示字母。切换窗口后会暂停自动读取。"/>
  </StackPanel></Border>
  <Border Style="{StaticResource card}"><StackPanel>
   <TextBlock Text="答案窗口" FontWeight="Bold" FontSize="16" Margin="0,0,0,7"/>

@@ -35,7 +35,6 @@ public partial class MainWindow : Window
         Padding = new Thickness(12, 8, 12, 2),
         FontWeight = FontWeights.Medium,
         FontSize = 12,
-        Foreground = new SolidColorBrush(Color.FromRgb(8, 118, 111)),
         Visibility = Visibility.Collapsed,
     };
     readonly Window popup = new() { Title = "练习答案", AllowsTransparency = true, WindowStyle = WindowStyle.None, Topmost = true, ShowActivated = false, ResizeMode = ResizeMode.NoResize, ShowInTaskbar = false, SizeToContent = SizeToContent.WidthAndHeight, MaxHeight = 380, Background = Brushes.Transparent };
@@ -51,6 +50,7 @@ public partial class MainWindow : Window
     bool ready, reading, active, finishing;
     bool answerVisible;
     bool manualRunning;
+    bool paused;
     readonly Revision revision = new();
     readonly AnswerVisibility visibility = new();
     CancellationTokenSource cancel = new();
@@ -153,6 +153,11 @@ public partial class MainWindow : Window
         output.Center();
         Flush();
         CheckCenter();
+        Ink.SelectedIndex = 2;
+        Flush();
+        if (!Equals(stateLabel.Foreground, label.Foreground))
+            throw new InvalidOperationException("Status text did not follow the answer ink color");
+        Ink.SelectedIndex = 0;
         using var baseline = new Drawing.Bitmap(100, 70, Drawing.Imaging.PixelFormat.Format32bppRgb);
         using var screen = (Drawing.Bitmap)baseline.Clone();
         using (var g = Drawing.Graphics.FromImage(screen))
@@ -193,6 +198,38 @@ public partial class MainWindow : Window
                 throw new InvalidOperationException("Image result did not reach popup. " + Status.Text);
         }
         finally { http = original; }
+        Stop();
+        using var errorClient = new HttpClient(new ImageErrorHandler()) { BaseAddress = new Uri("http://localhost/") };
+        http = errorClient;
+        try
+        {
+            var invalid = Resolve(null, Convert.ToBase64String(ScreenApi.Png(baseline)), revision.Current, true);
+            var wait = Environment.TickCount64 + 10000;
+            while (!invalid.IsCompleted && Environment.TickCount64 < wait) Flush();
+            if (!invalid.IsCompleted) throw new TimeoutException("Image error test timed out");
+            invalid.GetAwaiter().GetResult();
+            Flush();
+            if (!popup.IsVisible || stateLabel.Visibility != Visibility.Visible ||
+                stateLabel.Text != "截图内未包含题目" || label.Visibility == Visibility.Visible)
+                throw new InvalidOperationException("Missing screenshot error overlay. " + Status.Text);
+        }
+        finally { http = original; }
+        Pause(this, new RoutedEventArgs());
+        if ((PauseButton.Content as string) != "继续")
+            throw new InvalidOperationException("Pause button did not switch to Continue");
+        Pause(this, new RoutedEventArgs());
+        if ((PauseButton.Content as string) != "暂停")
+            throw new InvalidOperationException("Continue did not restore the Pause button");
+    }
+
+    sealed class ImageErrorHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) =>
+            Task.FromResult(new HttpResponseMessage((System.Net.HttpStatusCode)422)
+            {
+                Content = new StringContent(
+                    "{\"detail\":\"截图内未包含题目\"}", System.Text.Encoding.UTF8, "application/json")
+            });
     }
 
     sealed class SmokeAnswerHandler : HttpMessageHandler
@@ -217,6 +254,7 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        label.Foreground = stateLabel.Foreground = InkBrush();
         var content = new StackPanel();
         content.Children.Add(stateLabel);
         content.Children.Add(new ScrollViewer { Content = label, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = 330 });
@@ -406,10 +444,23 @@ public partial class MainWindow : Window
     {
         timer.Stop(); active = false;
         manualRunning = false; RemoveHotkey();
+        paused = false;
+        if (PauseButton != null) PauseButton.Content = "暂停";
         Invalidate();
     }
     void Changed(object sender, SelectionChangedEventArgs e) { if (!ready) return; Stop(); target = IntPtr.Zero; Status.Text = "设置已更改，请重新框选。"; }
-    void Pause(object sender, RoutedEventArgs e) { Stop(); Status.Text = "已暂停。"; }
+    void Pause(object sender, RoutedEventArgs e)
+    {
+        if (paused)
+        {
+            Retry(sender, e);
+            return;
+        }
+        Stop();
+        paused = true;
+        PauseButton.Content = "继续";
+        Status.Text = "已暂停。点击「继续」恢复检测。";
+    }
     void Retry(object sender, RoutedEventArgs e)
     {
         Stop(); if (target == IntPtr.Zero) { Status.Text = "请先框选题区。"; return; }
@@ -663,6 +714,42 @@ public partial class MainWindow : Window
 
     // ---------- page monitoring ----------
 
+    async Task<Question?> RecognizeAsync(int mode, int selected, Drawing.Bitmap bmp, long seq)
+    {
+        if (mode == 2) return null;
+        if (mode == 0)
+        {
+            // Automatic mode: local OCR first, UI Automation as fallback.
+            try
+            {
+                var clone = (Drawing.Bitmap)bmp.Clone();
+                var text = await Task.Run(() => { using (clone) return ocr.Value.Read(clone); });
+                if (!revision.Accept(seq)) return null;
+                return Question.ParseOcr(text, selected);
+            }
+            catch (Exception)
+            {
+                if (!revision.Accept(seq)) return null;
+            }
+            try
+            {
+                var a = area; var h = target;
+                string text = await Task.Run(() => ScreenApi.VisibleText(h, a)).WaitAsync(TimeSpan.FromMilliseconds(1300));
+                if (!revision.Accept(seq)) return null;
+                return Question.Parse(text, selected);
+            }
+            catch (Exception ex)
+            {
+                if (!revision.Accept(seq)) return null;
+                throw new FormatException(ex.Message);
+            }
+        }
+        var copy = (Drawing.Bitmap)bmp.Clone();
+        var ocrText = await Task.Run(() => { using (copy) return ocr.Value.Read(copy); });
+        if (!revision.Accept(seq)) return null;
+        return Question.ParseOcr(ocrText, selected);
+    }
+
     async void Tick(object? sender, EventArgs e)
     {
         try
@@ -721,27 +808,7 @@ public partial class MainWindow : Window
             if (mode != 2)
             {
                 reading = true;
-                try
-                {
-                    if (mode == 0)
-                    {
-                        try
-                        {
-                            var a = area; var h = target;
-                            string text = await Task.Run(() => ScreenApi.VisibleText(h, a)).WaitAsync(TimeSpan.FromMilliseconds(1300));
-                            if (!revision.Accept(seq)) return;
-                            q = Question.Parse(text, selected);
-                        }
-                        catch (Exception) { q = null; }
-                    }
-                    if (q == null)
-                    {
-                        var clone = (Drawing.Bitmap)bmp.Clone();
-                        var text = await Task.Run(() => { using (clone) return ocr.Value.Read(clone); });
-                        if (!revision.Accept(seq)) return;
-                        q = Question.ParseOcr(text, selected);
-                    }
-                }
+                try { q = await RecognizeAsync(mode, selected, bmp, seq); }
                 catch (Exception ex) { if (revision.Accept(seq)) Fail(ex.Message); return; }
                 finally { reading = false; }
             }
@@ -790,27 +857,7 @@ public partial class MainWindow : Window
                 if (mode != 2)
                 {
                     reading = true;
-                    try
-                    {
-                        if (mode == 0)
-                        {
-                            try
-                            {
-                                var a = area; var h = target;
-                                string text = await Task.Run(() => ScreenApi.VisibleText(h, a)).WaitAsync(TimeSpan.FromMilliseconds(1300));
-                                if (!revision.Accept(seq)) return;
-                                q = Question.Parse(text, selected);
-                            }
-                            catch (Exception) { q = null; }
-                        }
-                        if (q == null)
-                        {
-                            var clone = (Drawing.Bitmap)bmp.Clone();
-                            var text = await Task.Run(() => { using (clone) return ocr.Value.Read(clone); });
-                            if (!revision.Accept(seq)) return;
-                            q = Question.ParseOcr(text, selected);
-                        }
-                    }
+                    try { q = await RecognizeAsync(mode, selected, bmp, seq); }
                     finally { reading = false; }
                 }
                 if (!revision.Accept(seq)) return;
@@ -872,6 +919,13 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             if (!revision.Accept(seq)) return;
+            if (!displayed && image != null && ex is ApiException { Status: 422 } bad &&
+                bad.Message == "截图内未包含题目")
+            {
+                ShowErrorStatus(seq, "截图内未包含题目");
+                Status.Text = auto ? "截图内未包含题目，继续监测题区。" : "截图内未包含题目。";
+                return;
+            }
             ClearStatus(seq);
             if (displayed && ex is IOException or HttpRequestException or OperationCanceledException or JsonException)
             {
@@ -925,13 +979,19 @@ public partial class MainWindow : Window
         Stop(); current = new Result(new Question("single", "中国的首都是哪里？", ["上海", "广州", "北京"]), ["北京"], "北京是中国的首都。", "显示预览");
         Present();
     }
-    void StyleChanged(object sender, RoutedEventArgs e) { if (ready && current != null && popup.IsVisible) Present(); }
+    Brush InkBrush() => Ink.SelectedIndex switch { 1 => Brushes.White, 2 => Brushes.RoyalBlue, _ => Brushes.Black };
+    void StyleChanged(object sender, RoutedEventArgs e)
+    {
+        if (!ready) return;
+        label.Foreground = stateLabel.Foreground = InkBrush();
+        if (current != null && popup.IsVisible) Present();
+    }
     void Present()
     {
         if (current == null) return;
         label.Text = current.Render(View.SelectedIndex);
         label.FontSize = Size.Value;
-        label.Foreground = Ink.SelectedIndex switch { 1 => Brushes.White, 2 => Brushes.RoyalBlue, _ => Brushes.Black };
+        label.Foreground = stateLabel.Foreground = InkBrush();
         popup.Background = new SolidColorBrush(Color.FromArgb((byte)(255 * OpacitySlider.Value / 100), 255, 255, 255));
         string source = current.review_pending ? "题库 · AI 复核中" : current.Disagrees ? "题库与 AI 不同" : current.answers_match == true ? "题库与 AI 一致" : current.source;
         Status.Text = "答案来源 · " + source + (current.options_from_bank ? "　字母按题库顺序，请核对选项文字。" : "　拖动文字调整位置。");

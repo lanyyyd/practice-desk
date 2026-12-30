@@ -451,7 +451,10 @@ async def resolve(d: Query, u=Depends(user)):
                 q = await model.extract(cfg, d.image)
         hit = lookup(bank, q)
         if not hit and isinstance(q, StemQuery):
-            raise HTTPException(422, "未匹配到题库，请补充题干或完整选项")
+            raise HTTPException(
+                422,
+                "截图内未包含题目" if d.image else "未匹配到题库，请补充题干或完整选项",
+            )
         if not hit and not config["key"]:
             raise HTTPException(503, "题库未命中，请管理员配置模型")
 
@@ -499,7 +502,9 @@ async def resolve(d: Query, u=Depends(user)):
         return dict(question=target, source=source, **ai)
     except AmbiguousStem as e:
         event(name, bank, "失败")
-        raise HTTPException(422, str(e)) from None
+        raise HTTPException(
+            422, "截图内未包含题目" if d.image else str(e)
+        ) from None
     except (ValueError, HTTPException) as e:
         event(name, bank, "失败")
         if isinstance(e, HTTPException):

@@ -1,5 +1,11 @@
 using System.Drawing;
 using System;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 using Desk;
 static void Check(bool ok) { if(!ok)throw new Exception("Assertion failed"); }
 var q=Question.Parse("第 2 题 / 共 5 题\n多选题\n以下哪些是直辖市?\n口A.上海\n口B.北京\n口C.广州\nD.成都\n下一题",0);
@@ -137,3 +143,93 @@ Check(visibility.RequestObsolete(true, 3400)); // sustained page change
 visibility.BeginRequest();
 Check(!visibility.RequestObsolete(true, 3600));
 Console.WriteLine("Pending answer survives transient changes and expires on a page turn");
+
+// A bank answer must reach the UI before the slower AI review line arrives.
+var streamFirst = JsonSerializer.Serialize(
+    new Result(new Question("single", "流式测试题", ["广州", "北京"]), ["北京"], "", "题库", review_pending: true)) + "\n";
+var streamLast = JsonSerializer.Serialize(
+    new Result(new Question("single", "流式测试题", ["广州", "北京"]), ["北京"], "", "题库",
+        ai_answers: ["广州"], answers_match: false)) + "\n";
+using (var streamClient = new HttpClient(new FirstLineHandler(streamFirst, streamLast)) { BaseAddress = new Uri("http://localhost/") })
+{
+    var feed = AnswerFeed.Read(streamClient, 1, new Question("single", "流式测试题", ["广州", "北京"]),
+        null, default, "model-a", "low").GetAsyncEnumerator();
+    Check(feed.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult());
+    Check(feed.Current.review_pending && feed.Current.ai_answers == null && feed.Current.Render(1) == "B 北京");
+    FirstLineHandler.Release.SetResult();
+    Check(feed.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult());
+    Check(!feed.Current.review_pending && feed.Current.Render(1) == "题库答案：B 北京\nAI答案：A 广州");
+    Check(!feed.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult());
+    feed.DisposeAsync().AsTask().GetAwaiter().GetResult();
+}
+try
+{
+    AnswerFeed.CheckResponse(new HttpResponseMessage((HttpStatusCode)422)
+    {
+        Content = new StringContent("{\"detail\":\"截图内未包含题目\"}")
+    }, default).GetAwaiter().GetResult();
+    throw new Exception("Expected ApiException");
+}
+catch (ApiException ex)
+{
+    Check(ex.Status == 422 && ex.Message == "截图内未包含题目");
+}
+Console.WriteLine("Bank answer streams before AI review and API status is preserved");
+
+sealed class FirstLineHandler : HttpMessageHandler
+{
+    public static readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    readonly byte[] first;
+    readonly byte[] second;
+    public FirstLineHandler(string first, string second)
+    {
+        this.first = System.Text.Encoding.UTF8.GetBytes(first);
+        this.second = System.Text.Encoding.UTF8.GetBytes(second);
+    }
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+    {
+        var content = new StreamContent(new FirstLineStream(first, second, Release));
+        content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/x-ndjson");
+        return Task.FromResult(new HttpResponseMessage { Content = content });
+    }
+}
+
+sealed class FirstLineStream : Stream
+{
+    readonly byte[] first, second;
+    readonly TaskCompletionSource released;
+    int phase;
+    public FirstLineStream(byte[] first, byte[] second, TaskCompletionSource released)
+    {
+        this.first = first;
+        this.second = second;
+        this.released = released;
+    }
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length => throw new NotSupportedException();
+    public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+    public override void Flush() { }
+    public override int Read(byte[] buffer, int offset, int count) => ReadAsync(buffer.AsMemory(offset, count)).AsTask().GetAwaiter().GetResult();
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        if (phase == 0)
+        {
+            phase = 1;
+            first.CopyTo(buffer);
+            return first.Length;
+        }
+        if (phase == 1)
+        {
+            await released.Task.WaitAsync(cancellationToken);
+            phase = 2;
+            second.CopyTo(buffer);
+            return second.Length;
+        }
+        return 0;
+    }
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+}

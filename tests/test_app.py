@@ -525,7 +525,22 @@ def test_image_only_stem_and_no_guessing(client, monkeypatch):
         return dict(stem=PANEL["stem"], type="single", options=["A"], complete=False)
 
     monkeypatch.setattr(model, "invoke", incomplete)
-    assert client.post("/api/resolve", json=payload).status_code == 422
+    r = client.post("/api/resolve", json=payload)
+    assert r.status_code == 422 and r.json()["detail"] == "截图内未包含题目"
+
+    async def blank(*args):
+        return dict(stem="", type="stem", options=[], complete=False)
+
+    monkeypatch.setattr(model, "invoke", blank)
+    r = client.post("/api/resolve", json=payload)
+    assert r.status_code == 422 and r.json()["detail"] == "截图内未包含题目"
+
+    async def fragment(*args):
+        return dict(stem="完全不在题库中的片段", type="stem", options=[], complete=False)
+
+    monkeypatch.setattr(model, "invoke", fragment)
+    r = client.post("/api/resolve", json=payload)
+    assert r.status_code == 422 and r.json()["detail"] == "截图内未包含题目"
 
 
 def test_ambiguous_stem_and_specific_context(client):
