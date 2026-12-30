@@ -809,7 +809,13 @@ public partial class MainWindow : Window
             {
                 reading = true;
                 try { q = await RecognizeAsync(mode, selected, bmp, seq); }
-                catch (Exception ex) { if (revision.Accept(seq)) Fail(ex.Message); return; }
+                catch (Exception)
+                {
+                    if (!revision.Accept(seq)) return;
+                    ShowErrorStatus(seq, "截图内未包含题目");
+                    Status.Text = "截图内未包含题目，继续监测题区。";
+                    return;
+                }
                 finally { reading = false; }
             }
             if(!revision.Accept(seq)) return;
@@ -858,11 +864,26 @@ public partial class MainWindow : Window
                 {
                     reading = true;
                     try { q = await RecognizeAsync(mode, selected, bmp, seq); }
+                    catch (FormatException)
+                    {
+                        if (seq != revision.Current) return;
+                        ShowErrorStatus(seq, "截图内未包含题目");
+                        Status.Text = "截图内未包含题目。按 " + hotkey + " 重新截图。";
+                        return;
+                    }
                     finally { reading = false; }
                 }
                 if (!revision.Accept(seq)) return;
                 var image = q == null ? Convert.ToBase64String(ScreenApi.Png(bmp)) : null;
                 await Resolve(q, image, seq, false, preserve: true);
+            }
+        }
+        catch (FormatException)
+        {
+            if (seq == revision.Current && manualRunning)
+            {
+                ShowErrorStatus(seq, "截图内未包含题目");
+                Status.Text = "截图内未包含题目。按 " + hotkey + " 重新截图。";
             }
         }
         catch (Exception ex)
