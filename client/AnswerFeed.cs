@@ -113,6 +113,32 @@ internal static class AnswerFeed
         throw new EndOfStreamException("服务器未返回完整结果");
     }
 
+    public static async Task<Result> Revise(HttpClient http, int bank, Question question,
+        string? shortenText, string? model, string? effort, CancellationToken token)
+    {
+        if (question.type != "short" || (shortenText != null && string.IsNullOrWhiteSpace(shortenText)))
+            throw new ArgumentException("请选择有效的简答题答案");
+        var body = new Dictionary<string, object?>
+        {
+            ["bank"] = bank,
+            ["question"] = question,
+            ["action"] = shortenText == null ? "refresh" : "shorten",
+            ["model"] = model,
+            ["effort"] = effort,
+        };
+        if (shortenText != null) body["answer"] = shortenText;
+        using var content = Json(body);
+        using var response = await http.PostAsync("api/short-answer", content, token);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+            throw new InvalidOperationException("请先更新练习桌服务端以使用缩写和重新作答。");
+        await CheckResponse(response, token);
+        var result = Decode(await response.Content.ReadAsStringAsync(token));
+        if (result.source != "AI" || result.question.type != "short" ||
+            result.AiAnswers is not [var answer] || string.IsNullOrWhiteSpace(answer))
+            throw new InvalidDataException("AI 没有返回有效的简答题答案");
+        return result;
+    }
+
     static Result Decode(string value)
     {
         using var doc = JsonDocument.Parse(value);

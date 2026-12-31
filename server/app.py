@@ -1,7 +1,7 @@
 import asyncio, hashlib, hmac, os, secrets, sqlite3, time, json, io, base64
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from fastapi import FastAPI, Depends, Request, HTTPException, Header
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -325,13 +325,18 @@ def finished(k, t):
         t.exception()
 
 
-def bank_response(hit, ai=None):
+def bank_response(hit, ai=None, submitted=None):
     out = dict(
         question=hit.question,
         source="题库",
+        match_score=hit.score,
         options_from_bank=hit.options_from_bank,
         **hit.result,
     )
+    # An image may contain only a fragment. Preserve its transcription for
+    # the conversation without sending back or saving the screenshot.
+    if submitted is not None and submitted != hit.question:
+        out["submitted_question"] = submitted
     if ai:
         out.update(
             ai_answers=ai["answers"],
@@ -341,7 +346,7 @@ def bank_response(hit, ai=None):
     return out
 
 
-async def review_stream(hit, task, u, bank):
+async def review_stream(hit, task, u, bank, submitted=None):
     # Only the desktop client requests two newline-delimited JSON messages.
     # Keep one OCR pass and the same shared solver task as ordinary requests.
     def line(data):
@@ -350,7 +355,7 @@ async def review_stream(hit, task, u, bank):
             + "\n"
         )
 
-    yield line(dict(bank_response(hit), review_pending=True))
+    yield line(dict(bank_response(hit, submitted=submitted), review_pending=True))
     try:
         result, _ = await asyncio.shield(task)
         ai = project(hit.question, result)
@@ -364,7 +369,7 @@ async def review_stream(hit, task, u, bank):
     except HTTPException as exc:
         yield line({"detail": exc.detail})
         return
-    yield line(bank_response(hit, ai))
+    yield line(bank_response(hit, ai, submitted))
 
 
 def allowed_models():
@@ -418,29 +423,72 @@ async def fetch_models(d: ModelLookup, u=Depends(admin)):
     }
 
 
-class Query(BaseModel):
-    progressive: bool = False
+class ModelRequest(BaseModel):
     bank: int
-    question: Question | StemQuery | None = None
-    image: str | None = Field(None, max_length=5800000)
     model: str | None = Field(None, max_length=200)
     effort: str | None = Field(None, max_length=20)
 
 
-@api.post("/api/resolve")
-async def resolve(d: Query, u=Depends(user)):
-    bank = d.bank
-    if not enabled(bank):
+def request_config(d: ModelRequest):
+    if not enabled(d.bank):
         raise HTTPException(403, "题库不存在或已停用")
-    if bool(d.image) == bool(d.question):
-        raise HTTPException(422, "须提供图片或题目中的一种")
     chosen = (d.model or "").strip()
     if config["key"] and chosen and chosen not in allowed_models():
         raise HTTPException(422, "所选模型不可用，请刷新模型列表")
     effort = (d.effort or "").strip().lower() or model.DEFAULT_EFFORT
     if effort not in model.EFFORTS:
         raise HTTPException(422, "思考强度不可用，仅支持 low、high、max")
-    cfg = config | {"model": chosen or config["model"], "effort": effort}
+    return config | {"model": chosen or config["model"], "effort": effort}
+
+
+class ShortAction(ModelRequest):
+    model_config = ConfigDict(extra="forbid")
+    question: Question
+    action: Literal["shorten", "refresh"]
+    answer: str | None = Field(None, max_length=8000)
+
+
+@api.post("/api/short-answer")
+async def short_answer(d: ShortAction, u=Depends(user)):
+    """A deliberate new generation, never a lookup, shared job or bank edit."""
+    q = d.question
+    if q.type != "short":
+        raise HTTPException(422, "仅支持简答题")
+    if d.action == "shorten" and not (d.answer or "").strip():
+        raise HTTPException(422, "请提供要缩写的答案正文")
+    if d.action == "refresh" and d.answer is not None:
+        raise HTTPException(422, "重新作答只需提供原题")
+    async with gate:
+        await user("Bearer " + u["token"])
+        cfg = request_config(d)
+        if not cfg["key"] or not cfg["model"]:
+            raise HTTPException(503, "请管理员先配置 AI 模型")
+        event(u["name"], d.bank, "简答缩写" if d.action == "shorten" else "简答重答")
+        try:
+            if d.action == "shorten":
+                result = await model.shorten(cfg, q, d.answer.strip())
+            else:
+                result = await model.solve(cfg, q)
+        except ValueError:
+            raise HTTPException(502, "AI 未返回有效的简答题答案，请重试") from None
+    await user("Bearer " + u["token"])
+    if not enabled(d.bank):
+        raise HTTPException(403, "题库已停用")
+    return dict(question=q, source="AI", **result)
+
+
+class Query(ModelRequest):
+    progressive: bool = False
+    question: Question | StemQuery | None = None
+    image: str | None = Field(None, max_length=5800000)
+
+
+@api.post("/api/resolve")
+async def resolve(d: Query, u=Depends(user)):
+    bank = d.bank
+    cfg = request_config(d)
+    if bool(d.image) == bool(d.question):
+        raise HTTPException(422, "须提供图片或题目中的一种")
     start = time.monotonic()
     name = u["name"]
     try:
@@ -477,7 +525,7 @@ async def resolve(d: Query, u=Depends(user)):
                     raise HTTPException(403, "题库已停用")
                 event(name, bank, source, (time.monotonic() - start) * 1000)
                 return StreamingResponse(
-                    review_stream(hit, jobs[k], u, bank),
+                    review_stream(hit, jobs[k], u, bank, q if d.image else None),
                     media_type="application/x-ndjson",
                     headers={"X-Accel-Buffering": "no"},
                 )
@@ -498,7 +546,7 @@ async def resolve(d: Query, u=Depends(user)):
             raise HTTPException(403, "题库已停用")
         event(name, bank, source, (time.monotonic() - start) * 1000)
         if hit:
-            return bank_response(hit, ai)
+            return bank_response(hit, ai, q if d.image else None)
         return dict(question=target, source=source, **ai)
     except AmbiguousStem as e:
         event(name, bank, "失败")

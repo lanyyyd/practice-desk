@@ -12,7 +12,7 @@ public static class AnswerCopy
     public static Outcome TryCopy(Result result, bool enabled, Action<string> write)
     {
         if (!enabled || result.question.type != "short" ||
-            result.answers is not [var text] || string.IsNullOrWhiteSpace(text))
+            result.AiAnswers is not [var text] || string.IsNullOrWhiteSpace(text))
             return Outcome.Skipped;
 
         try

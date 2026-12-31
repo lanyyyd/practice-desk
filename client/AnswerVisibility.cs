@@ -6,7 +6,13 @@ namespace Desk;
 // and switching away from the bound window must still take effect immediately.
 internal sealed class AnswerVisibility
 {
-    const long MinimumMs = 2000;
+    int minimumMs = 2000;
+    public int MinimumMs
+    {
+        get => minimumMs;
+        set => minimumMs = Math.Clamp(value, 1000, 5000);
+    }
+
     long shownAt;
     bool changedLastFrame;
 

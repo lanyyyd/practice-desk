@@ -54,6 +54,10 @@ public partial class MainWindow : Window
     readonly Revision revision = new();
     readonly AnswerVisibility visibility = new();
     CancellationTokenSource cancel = new();
+    AnswerHistory history = new();
+    HistoryStore? historyStore;
+    HistoryWindow? historyWindow;
+    long copyRequest;
 
     // Overlay status: capture -> upload -> waiting for the model.
     long statusSeq;
@@ -93,9 +97,9 @@ public partial class MainWindow : Window
                 {
                     // Only on the disposable Windows runner, never on a user's --smoke run.
                     var test = new Result(new Question("short", "简述光合作用。", []),
-                        ["吸收光能\r\n释放氧气"], "示例解析", "题库");
+                        ["题库正文"], "示例解析", "题库", ai_answers: ["吸收光能\r\n释放氧气"]);
                     if (AnswerCopy.TryCopy(test, true, WriteAnswer) != AnswerCopy.Outcome.Copied ||
-                        Clipboard.GetText(TextDataFormat.UnicodeText) != test.answers[0]) return 4;
+                        Clipboard.GetText(TextDataFormat.UnicodeText) != test.ai_answers![0]) return 4;
                 }
                 var app = new Application();
                 var w = new MainWindow();
@@ -125,6 +129,13 @@ public partial class MainWindow : Window
                 throw new InvalidOperationException($"Popup at {actual}, expected {expected}");
         }
         Show();
+        double initialSeconds = MinimumDisplay.Value;
+        foreach (double seconds in new[] { 1, 2.5, 5, initialSeconds })
+        {
+            MinimumDisplay.Value = seconds;
+            if (visibility.MinimumMs != seconds * 1000)
+                throw new InvalidOperationException("Display duration slider did not update the timer");
+        }
         Preview(this, new RoutedEventArgs());
         Flush();
         var display = Forms.Screen.FromHandle(new WindowInteropHelper(this).Handle);
@@ -220,6 +231,7 @@ public partial class MainWindow : Window
         Pause(this, new RoutedEventArgs());
         if ((PauseButton.Content as string) != "暂停")
             throw new InvalidOperationException("Continue did not restore the Pause button");
+        CheckHistory();
     }
 
     sealed class ImageErrorHandler : HttpMessageHandler
@@ -254,6 +266,7 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        LoadMinimumDisplay();
         label.Foreground = stateLabel.Foreground = InkBrush();
         var content = new StackPanel();
         content.Children.Add(stateLabel);
@@ -263,7 +276,7 @@ public partial class MainWindow : Window
             (timer.IsEnabled || manualRunning) && !area.IsEmpty ? Forms.Screen.FromRectangle(area) :
             Forms.Screen.FromHandle(new WindowInteropHelper(this).Handle));
         popup.Closing += (_, e) => { if (!finishing) { e.Cancel = true; popup.Hide(); } };
-        Closed += (_, _) => { finishing = true; RemoveHotkey(); Stop(); popup.Close(); http.Dispose(); };
+        Closed += (_, _) => { finishing = true; Stop(); EndHistory(); popup.Close(); http.Dispose(); };
         SourceInitialized += (_, _) =>
         {
             source = HwndSource.FromHwnd(new WindowInteropHelper(this).Handle);
@@ -276,6 +289,31 @@ public partial class MainWindow : Window
         ready = true;
         var file = Path.Combine(AppContext.BaseDirectory, "server.txt");
         if (File.Exists(file)) Address.Text = File.ReadAllText(file).Trim();
+    }
+    void LoadMinimumDisplay()
+    {
+        var settings = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PracticeDesk");
+        var durationFile = Path.Combine(settings, "minimum-display-ms.txt");
+        try
+        {
+            if (File.Exists(durationFile) && int.TryParse(File.ReadAllText(durationFile), out int ms)
+                && ms is >= 1000 and <= 5000 && ms % 500 == 0)
+                visibility.MinimumMs = ms;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        int initialMs = visibility.MinimumMs;
+        MinimumDisplay.Value = initialMs / 1000.0;
+        MinimumDisplay.ValueChanged += (_, e) => visibility.MinimumMs = (int)Math.Round(e.NewValue * 1000);
+        Closed += (_, _) =>
+        {
+            if (initialMs == visibility.MinimumMs) return;
+            try
+            {
+                Directory.CreateDirectory(settings);
+                File.WriteAllText(durationFile, visibility.MinimumMs.ToString());
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        };
     }
     static async Task<T> Request<T>(HttpClient client, string path, object? body = null, CancellationToken token = default)
     {
@@ -293,12 +331,15 @@ public partial class MainWindow : Window
             if (root.Scheme != "https" && !(root.Scheme == "http" && root.IsLoopback)) throw new Exception("远程地址必须使用 HTTPS");
             http.Dispose(); http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { BaseAddress = root, Timeout = TimeSpan.FromSeconds(195) };
             Status.Text = "连接服务器…";
-            var d = await Request<JsonElement>(http, "api/login", new { name = Username.Text.Trim(), password = Password.Password });
+            string account = Username.Text.Trim();
+            var d = await Request<JsonElement>(http, "api/login", new { name = account, password = Password.Password });
             Password.Clear(); http.DefaultRequestHeaders.Authorization = new("Bearer", d.GetProperty("token").GetString());
             var banks = await Request<BankItem[]>(http, "api/banks");
             await LoadModelsAsync();
             Bank.ItemsSource = banks; Bank.SelectedIndex = banks.Length > 0 ? 0 : -1;
-            Session.Visibility = Exit.Visibility = Visibility.Visible; LoginPanel.Visibility = Visibility.Collapsed;
+            historyStore = new HistoryStore(root, account);
+            history = historyStore.History;
+            Session.Visibility = Exit.Visibility = HistoryButton.Visibility = Visibility.Visible; LoginPanel.Visibility = Visibility.Collapsed;
             Status.Text = banks.Length > 0 ? "选择练习网页，再框选题区。" : "暂无已启用的题库，请联系管理员。";
         }
         catch (Exception ex) { Status.Text = ex.Message; }
@@ -422,20 +463,66 @@ public partial class MainWindow : Window
     }
     async void SignOut(object sender, RoutedEventArgs e)
     {
-        Stop(); target = IntPtr.Zero; area = Drawing.Rectangle.Empty; Manual.Clear();
+        Stop(); EndHistory(); target = IntPtr.Zero; area = Drawing.Rectangle.Empty; Manual.Clear();
         Model.Items.Clear(); Model.Items.Add("服务端未配置可切换模型"); Model.IsEnabled = false;
         Effort.IsEnabled = false;
-        var old = http; Session.Visibility = Exit.Visibility = Visibility.Collapsed; LoginPanel.Visibility = Visibility.Visible;
+        var old = http; Session.Visibility = Exit.Visibility = HistoryButton.Visibility = Visibility.Collapsed; LoginPanel.Visibility = Visibility.Visible;
         Status.Text = "已退出。"; try { await old.PostAsync("api/logout", AnswerFeed.Json(new { })); } catch { } finally { old.Dispose(); }
     }
+    void OpenHistory(object sender, RoutedEventArgs e)
+    {
+        if (historyWindow != null)
+        {
+            if (historyWindow.WindowState == WindowState.Minimized) historyWindow.WindowState = WindowState.Normal;
+            historyWindow.Activate();
+            return;
+        }
+        historyWindow = new HistoryWindow(history, historyStore, ReviseShort) { Owner = this };
+        // A manual-mode overlay may otherwise cover the answer and buttons.
+        historyWindow.Activated += (_, _) => popup.Topmost = false;
+        historyWindow.Deactivated += (_, _) => { if (!finishing) popup.Topmost = true; };
+        historyWindow.Closed += (_, _) => historyWindow = null;
+        historyWindow.Show();
+    }
+
+    void EndHistory()
+    {
+        historyWindow?.Close();
+        historyStore?.Flush();
+        historyStore = null;
+        history = new AnswerHistory();
+    }
+
+    async Task<string> ReviseShort(HistoryEntry entry, bool shorten, CancellationToken token)
+    {
+        var book = history;
+        var turn = entry.Turn;
+        if (turn.Reply == null || !book.Items.Contains(entry)) return "";
+        var model = SelectedModel();
+        var effort = SelectedEffort();
+        var request = ++copyRequest;
+        var result = await AnswerFeed.Revise(http, turn.Bank.id, turn.Reply.question,
+            shorten ? entry.ShortenText : null, model, effort, token);
+        token.ThrowIfCancellationRequested();
+        if (book != history || !book.Items.Contains(entry)) return "";
+        book.Revise(entry, new(result.answers[0], result.explanation, shorten, model, effort));
+        return AnswerCopy.TryCopy(result, request == copyRequest && AutoCopyShort.IsChecked == true, WriteAnswer) switch
+        {
+            AnswerCopy.Outcome.Copied => "已复制 AI 答案",
+            AnswerCopy.Outcome.Unavailable => "剪贴板不可用，可选中正文手动复制。",
+            _ => ""
+        };
+    }
+
     void Demo(object sender, RoutedEventArgs e)
     {
         try { Process.Start(new ProcessStartInfo(new Uri(http.BaseAddress!, "static/demo.html").ToString()) { UseShellExecute = true }); }
         catch (Exception ex) { Status.Text = ex.Message; }
     }
-    void Invalidate()
+    void Invalidate(bool finishInHistory = false)
     {
-        revision.Next(); cancel.Cancel(); cancel.Dispose(); cancel = new();
+        revision.Next();
+        if (!finishInHistory) { cancel.Cancel(); cancel.Dispose(); cancel = new(); }
         cleanFrame?.Dispose(); cleanFrame = null;
         previous = sent = lastQuestion = ""; current = null;
         HideOverlay();
@@ -766,7 +853,9 @@ public partial class MainWindow : Window
                     if (answerVisible && popup.IsVisible && visibility.Protected(Environment.TickCount64)) return;
                     if (!answerVisible && sent.Length > 0 && !visibility.RequestObsolete(true, Environment.TickCount64)) return;
                 }
-                if (active) { Invalidate(); active = false; }
+                // Switching to our history must not cancel the second line of a
+                // review. Invalidate the overlay and clipboard immediately.
+                if (active) { Invalidate(finishInHistory: IsActive || historyWindow?.IsActive == true); active = false; }
                 Status.Text = "暂停读取。请返回原网页，若标题或位置改变请重新框选。"; return;
             }
             active = true;
@@ -914,25 +1003,30 @@ public partial class MainWindow : Window
         var model = SelectedModel();
         var effort = SelectedEffort();
         bool displayed = false;
-        var copy = AnswerCopy.Outcome.Skipped;
+        var request = ++copyRequest;
+        var book = history;
+        var entry = book.Begin(item, question, model, effort);
         try
         {
             await foreach (var r in AnswerFeed.Read(http, item.id, question, image, token, model, effort,
                 () => PostUploaded(seq)))
             {
-                if (!revision.Accept(seq)) return;
-                if (auto && !await CanShow(seq, token)) return;
-                if (!revision.Accept(seq)) return;
+                if (token.IsCancellationRequested || book != history) return;
+                book.Receive(entry, r);
+                if (!revision.Accept(seq)) continue;
+                if (auto && !await CanShow(seq, token)) continue;
+                if (!revision.Accept(seq)) continue;
                 current = r;
                 Present();
                 if (!revision.Accept(seq)) return;
                 if (r.review_pending) SetThinkingNow(seq); else ClearStatus(seq);
-                if (!displayed)
-                    copy = AnswerCopy.TryCopy(r, AutoCopyShort.IsChecked == true, WriteAnswer);
+                var copy = AnswerCopy.TryCopy(r, request == copyRequest && AutoCopyShort.IsChecked == true, WriteAnswer);
                 if (copy == AnswerCopy.Outcome.Copied)
-                    Status.Text = r.Disagrees ? "两份答案不同，已复制题库中的简答题正文。" : "简答题答案已复制到剪贴板，可按 Ctrl+V 粘贴。";
+                    Status.Text = "已复制 AI 简答题正文，可按 Ctrl+V 粘贴。";
                 else if (copy == AnswerCopy.Outcome.Unavailable)
-                    Status.Text = "剪贴板不可用，答案仍在悬浮窗中。可稍后重新查询。";
+                    Status.Text = "剪贴板不可用，可在答题历史中选中正文手动复制。";
+                else if (r.question.type == "short" && !r.review_pending && r.AiAnswers == null && AutoCopyShort.IsChecked == true)
+                    Status.Text = "只有题库答案，剪贴板未更改。";
                 displayed = true;
             }
             if (revision.Accept(seq)) ClearStatus(seq);
@@ -962,6 +1056,7 @@ public partial class MainWindow : Window
             }
             Fail(ex is OperationCanceledException ? "连接超时" : ex.Message);
         }
+        finally { book.Finish(entry); }
     }
 
     async Task<bool> CanShow(long seq, CancellationToken token)

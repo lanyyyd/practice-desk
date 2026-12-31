@@ -27,7 +27,7 @@ var shortReply = new Result(new Question("short", "简述原理。", []), [body]
 int writes = 0;
 string copied = "";
 void Store(string text) { writes++; copied = text; }
-foreach (var source in new[] { "AI", "题库", "合并" })
+foreach (var source in new[] { "AI", "合并" })
 {
     int before = writes;
     var reply = shortReply with { source = source };
@@ -37,15 +37,19 @@ foreach (var source in new[] { "AI", "题库", "合并" })
 }
 foreach (var kind in new[] { "single", "multi", "judge", "blank" })
 {
-    var reply = shortReply with { question = shortReply.question with { type = kind } };
+    var reply = shortReply with { question = shortReply.question with { type = kind }, ai_answers = ["仅测试"] };
     Check(AnswerCopy.TryCopy(reply, true, Store) == AnswerCopy.Outcome.Skipped);
 }
-Check(AnswerCopy.TryCopy(shortReply, false, Store) == AnswerCopy.Outcome.Skipped);
-Check(AnswerCopy.TryCopy(shortReply with { answers = ["  "] }, true, Store) == AnswerCopy.Outcome.Skipped);
-Check(AnswerCopy.TryCopy(shortReply with { answers = [] }, true, Store) == AnswerCopy.Outcome.Skipped);
-Check(AnswerCopy.TryCopy(shortReply, true, _ => throw new System.Runtime.InteropServices.COMException()) ==
+var reviewed = shortReply with { ai_answers = ["第一段，保留换行。\n第二段"], answers_match = true };
+Check(AnswerCopy.TryCopy(shortReply, true, Store) == AnswerCopy.Outcome.Skipped);
+Check(AnswerCopy.TryCopy(reviewed, false, Store) == AnswerCopy.Outcome.Skipped);
+Check(AnswerCopy.TryCopy(reviewed with { review_pending = true }, true, Store) == AnswerCopy.Outcome.Skipped);
+Check(AnswerCopy.TryCopy(shortReply with { ai_answers = ["  "] }, true, Store) == AnswerCopy.Outcome.Skipped);
+Check(AnswerCopy.TryCopy(shortReply with { ai_answers = [] }, true, Store) == AnswerCopy.Outcome.Skipped);
+Check(AnswerCopy.TryCopy(reviewed, true, _ => throw new System.Runtime.InteropServices.COMException()) ==
       AnswerCopy.Outcome.Unavailable);
-Check(writes == 3);
+Check(AnswerCopy.TryCopy(reviewed, true, Store) == AnswerCopy.Outcome.Copied);
+Check(writes == 3 && copied == reviewed.ai_answers[0] && copied != body);
 Console.WriteLine("Client logic and short-answer copying OK");
 
 
@@ -91,6 +95,21 @@ Check(!visibility.ShouldRefresh(true, 14200)); // A single changed frame.
 Check(!visibility.ShouldRefresh(false, 14600));
 Check(!visibility.ShouldRefresh(true, 15000));
 Check(visibility.ShouldRefresh(true, 15400));
+foreach (int ms in new[] { 1000, 1500, 2000, 2500, 3000, 3500, 4000, 4500, 5000 })
+{
+    visibility.MinimumMs = ms;
+    visibility.Shown(20000);
+    Check(!visibility.ShouldRefresh(true, 20000 + ms - 1));
+    Check(visibility.ShouldRefresh(true, 20000 + ms));
+    visibility.Shown(30000);
+    Check(!visibility.ShouldRefresh(false, 30000 + ms + 400)); // no change, no expiry
+}
+visibility.Shown(40000);
+visibility.MinimumMs = 6000;
+Check(visibility.Protected(44999) && !visibility.Protected(45000));
+visibility.MinimumMs = 0;
+Check(visibility.Protected(40999) && !visibility.Protected(41000));
+Console.WriteLine("Adjustable minimum display duration and bounds OK");
 byte[] original = [255, 255, 255, 0, 50, 50, 50, 255];
 Check(AnswerVisibility.SameExceptTint(original, [255, 241, 225, 255, 51, 48, 48, 0]));
 Check(!AnswerVisibility.SameExceptTint(original, [255, 255, 255, 0, 50, 50, 255, 0]));
@@ -126,7 +145,7 @@ var splitMulti = a with { ai_answers = ["北京","广州"], answers_match = fals
 Check(splitMulti.Render(0) == "题库答案：A、B\nAI答案：B、C");
 var splitText = shortReply with { ai_answers = ["另一种解释"], answers_match = false };
 Check(splitText.Render(1) == "题库答案：" + body + "\nAI答案：另一种解释");
-Check(AnswerCopy.TryCopy(splitText, true, Store) == AnswerCopy.Outcome.Copied && copied == body);
+Check(AnswerCopy.TryCopy(splitText, true, Store) == AnswerCopy.Outcome.Copied && copied == "另一种解释");
 var oldServer = System.Text.Json.JsonSerializer.Deserialize<Result>("""
     {"question":{"type":"short","stem":"旧版题目","options":[]},"source":"题库","answers":["旧版答案"],"explanation":""}
     """)!;
@@ -175,6 +194,92 @@ catch (ApiException ex)
     Check(ex.Status == 422 && ex.Message == "截图内未包含题目");
 }
 Console.WriteLine("Bank answer streams before AI review and API status is preserved");
+
+// A bank-first stream is one conversation and triggers one AI-only clipboard write.
+var history = new AnswerHistory();
+var bankItem = new BankItem(1, "测试科目");
+var entry = history.Begin(bankItem, null, "model-a", "high");
+Check(!entry.Ready && history.Snapshot().Length == 0);
+var pending = shortReply with { review_pending = true, submitted_question = fragment, match_score = 0.972 };
+int beforeReview = writes;
+history.Receive(entry, pending);
+Check(!entry.Ready && entry.HasBank && !entry.HasAi && entry.BankText == body);
+Check(entry.MatchLabel.Contains("97%") && entry.SentText == tail && entry.MatchedText == shortReply.question.stem);
+Check(AnswerCopy.TryCopy(pending, true, Store) == AnswerCopy.Outcome.Skipped && writes == beforeReview);
+history.Receive(entry, splitText with { ai_explanation = "AI 解析" });
+history.Finish(entry);
+Check(history.Items.Count == 1 && entry.Ready && entry.IsShort && entry.HasAi);
+Check(entry.BankExplanation.EndsWith("额外解析") && entry.AiExplanation.EndsWith("AI 解析"));
+Check(entry.ShortenText == "另一种解释" && entry.BankText == body);
+Check(AnswerCopy.TryCopy(entry.Turn.Reply, true, Store) == AnswerCopy.Outcome.Copied);
+Check(writes == beforeReview + 1 && copied == entry.AiText);
+entry.ActionState(true, "正在缩写…");
+Check(!entry.Ready);
+history.Revise(entry, new("1. 简洁\n2. 清楚", "", true, "model-b", "max"));
+entry.ActionState(false, "");
+Check(entry.AiText == "1. 简洁\n2. 清楚" && entry.ShortenText == entry.AiText);
+Check(entry.HasOriginal && entry.OriginalText == copied && entry.BankText == body && entry.ModelLabel == "model-b · max");
+var saved = JsonSerializer.Serialize(history.Snapshot());
+var loaded = new AnswerHistory(JsonSerializer.Deserialize<HistoryTurn[]>(saved));
+Check(loaded.Items.Count == 1 && loaded.Items[0].AiText == entry.AiText && loaded.Items[0].BankText == body);
+Check(loaded.Items[0].OriginalText == "另一种解释" && loaded.Items[0].SentText == tail);
+var questionOnly = history.Begin(bankItem, fragment, null, null);
+history.Receive(questionOnly, fromServer);
+Check(!questionOnly.IsShort && questionOnly.HasAi && questionOnly.HasBank);
+Check(questionOnly.BankText == "B 用户界面" && questionOnly.AiText == questionOnly.BankText && questionOnly.BankOrder);
+Check(questionOnly.MatchedText.Contains("B. 用户界面") && questionOnly.SentText == tail);
+var failed = history.Begin(bankItem, null, null, null);
+history.Finish(failed);
+Check(history.Items.Count == 2);
+var interrupted = history.Begin(bankItem, shortReply.question, null, null);
+history.Receive(interrupted, pending);
+history.Finish(interrupted);
+Check(interrupted.Ready && !interrupted.HasAi && interrupted.ShortenText == body);
+for (int i=0; i<AnswerHistory.Limit; i++)
+{
+    var next = history.Begin(bankItem, shortReply.question, null, null);
+    history.Receive(next, shortReply with { source = "AI" });
+    Check(next.AiText == body && !next.HasBank && next.AiExplanation.EndsWith("额外解析"));
+}
+Check(history.Items.Count == AnswerHistory.Limit && !history.Items.Contains(entry));
+var cleared = history.Begin(bankItem, null, null, null);
+history.Clear();
+history.Receive(cleared, fromServer);
+Check(history.Items.Count == 0);
+Console.WriteLine("Progressive history, AI-only copy, revisions, retention and clear OK");
+
+using (var editClient = new HttpClient(new ReviseHandler()) { BaseAddress = new Uri("http://localhost/") })
+{
+    foreach (var text in new[] { "当前答案", null })
+    {
+        var edit = AnswerFeed.Revise(editClient, 1, shortReply.question, text, "model-a", "max", default)
+            .GetAwaiter().GetResult();
+        Check(edit.AiAnswers[0] == (text == null ? "刷新结果" : "1. 缩写结果"));
+    }
+}
+Console.WriteLine("Short answer actions send only the selected question, answer and model preferences");
+
+sealed class ReviseHandler : HttpMessageHandler
+{
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+    {
+        if (request.RequestUri.AbsolutePath != "/api/short-answer" || request.Content.Headers.ContentLength is not > 0)
+            throw new InvalidDataException("Incorrect history request");
+        using var doc = JsonDocument.Parse(await request.Content.ReadAsStringAsync(token));
+        var data = doc.RootElement;
+        var question = data.GetProperty("question").Deserialize<Question>();
+        bool shorten = data.GetProperty("action").GetString() == "shorten";
+        if (data.GetProperty("bank").GetInt32() != 1 || data.GetProperty("model").GetString() != "model-a" ||
+            data.GetProperty("effort").GetString() != "max" || question.stem != "简述原理。" ||
+            data.TryGetProperty("answer", out var text) != shorten || (shorten && text.GetString() != "当前答案") ||
+            (!shorten && data.GetProperty("action").GetString() != "refresh") || data.TryGetProperty("image", out _))
+            throw new InvalidDataException("Incorrect history payload");
+        return new HttpResponseMessage
+        {
+            Content = AnswerFeed.Json(new Result(question, [shorten ? "1. 缩写结果" : "刷新结果"], "", "AI"))
+        };
+    }
+}
 
 sealed class FirstLineHandler : HttpMessageHandler
 {

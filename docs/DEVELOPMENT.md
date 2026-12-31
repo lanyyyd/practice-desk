@@ -17,6 +17,13 @@
 
 桌面端请求包含 `progressive: true`。命中并启用复核时，服务端以 `application/x-ndjson` 发送两行 JSON，首行有 `review_pending: true`，第二行包含最终结果。复核失败时保留题库答案，权限失效时返回 detail。其余情况和旧客户端继续使用单个 JSON 响应。桌面端同时兼容两种响应。v0.2.0 起桌面端可附加可选 `model` 字段，服务端按该模型创建或复用该模型对应的解题任务。v0.2.1 起可再附加可选 `effort` 字段（low、high、max，默认 low），服务端将该值作为 `reasoning_effort` 传给 OpenAI 兼容接口，并按“模型 + 思考强度”隔离解题任务；桌面端登录后读取 `efforts` 与 `default_effort`，在本机保存上次选择。
 
+## 答题历史与简答题（v0.2.4）
+
+- 题库命中响应增加 `match_score`，取值为 0 到 1。图片转录结果和完整匹配题目不同时，两阶段响应都附加 `submitted_question`。文字查询直接使用客户端发出的题面。
+- `POST /api/short-answer` 需要登录，传入 `bank`、完整的 `question`（仅 `short`）和 `action`，可附加 `model`、`effort`。选择 `shorten` 时携带 `answer` 正文（1～8000 字），选择 `refresh` 时省略该字段。两者使用相同的模型白名单、并发限制和输出校验，绕过查库、共享解题任务和入库逻辑，成功后返回 `source="AI"` 的普通回答。
+- Windows 端把同一次查询的两个阶段合并为一条记录。剪贴板仅接受已确认有效的 AI 简答题正文。题库命中取 `ai_answers`，来源为 AI 或合并时取 `answers`。每次查询至多复制一次。
+- 历史按服务地址和账号隔离，使用 Windows DPAPI 当前用户范围加密。CI 的 Windows 自检通过本地模拟响应验证历史窗口、实际剪贴板、两个按钮和加密记录回读。
+
 ## 本地测试和构建
 
 安装 Python 3.12 和 .NET 10 SDK，在仓库根目录执行

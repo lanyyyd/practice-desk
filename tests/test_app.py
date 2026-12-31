@@ -734,6 +734,12 @@ def test_progressive_image_answers(client, monkeypatch, review):
     assert first["review_pending"] and "ai_answers" not in first
     assert first["answers"] == last["answers"] == ["北京"]
     assert first["options_from_bank"] and first["question"] == last["question"]
+    assert (
+        first["submitted_question"]["stem"]
+        == last["submitted_question"]["stem"]
+        == "中国的首都"
+    )
+    assert 0 < first["match_score"] == last["match_score"] <= 1
     assert not last.get("review_pending")
     if review is None:
         assert "ai_answers" not in last
@@ -910,3 +916,83 @@ def test_models_list_opens_efforts_for_every_model(client, monkeypatch):
     r = client.get("/api/models").json()
     assert r["models"] == ["model-a", "model-b"]
     assert r["efforts"] == ["low", "high", "max"] and r["default_effort"] == "low"
+
+
+def test_short_history_actions_are_independent_of_bank(client, monkeypatch):
+    import json
+
+    q = client.get("/api/demo").json()[4]
+    before = app.rows("select * from questions order by id")
+    calls = []
+
+    async def fake(cfg, prompt, content):
+        assert cfg["model"] == "study" and cfg["effort"] == "high"
+        data = json.loads(content)
+        calls.append(data)
+        if "answer" in data:
+            assert "在这个答案基础上缩写一下" in prompt and "1.xxx2.xxx" in prompt
+            assert data["question"]["stem"] == q["stem"]
+            assert data["answer"] == "当前显示的 AI 正文"
+            assert "explanation" not in data
+            return {"answers": ["1. 吸收光能\n2. 释放氧气"]}
+        assert data["stem"] == q["stem"] and "answers" not in data
+        return {"answers": [f"第 {len(calls)} 次作答"], "explanation": "本次解析"}
+
+    monkeypatch.setattr(model, "invoke", fake)
+    app.config.update(key="test", model="default", models=["study"])
+    data = dict(bank=1, question=q, model="study", effort="HIGH", action="refresh")
+    url = "/api/short-answer"
+    r = client.post(url, json=dict(data, action="shorten", answer="当前显示的 AI 正文"))
+    assert r.status_code == 200 and r.json()["source"] == "AI"
+    assert r.json()["answers"] == ["1. 吸收光能\n2. 释放氧气"]
+    for n in [2, 3]:
+        r = client.post(url, json=data)
+        assert r.json()["answers"] == [f"第 {n} 次作答"]
+        assert r.json()["explanation"] == "本次解析"
+    data["question"] = {"type": "short", "stem": "尚未入库的新简答题"}
+    monkeypatch.setattr(
+        model, "solve", lambda *_: asyncio.sleep(0, result={"answers": ["新回答"]})
+    )
+    assert client.post(url, json=data).json()["answers"] == ["新回答"]
+    assert app.rows("select * from questions order by id") == before
+    assert len(calls) == 3 and not app.jobs
+
+
+def test_short_history_validates_access_and_input(client, monkeypatch):
+    demo = client.get("/api/demo").json()
+    data = dict(bank=1, question=demo[4], action="refresh")
+    url = "/api/short-answer"
+    assert client.post(url, headers={"Authorization": ""}, json=data).status_code == 401
+    assert client.post(url, json=data).status_code == 503
+    app.config.update(key="test", model="study")
+    for change in [
+        dict(action="other"),
+        dict(question=demo[0]),
+        dict(question={"type": "stem", "stem": "简述光合作用"}),
+        dict(model="hidden"),
+        dict(effort="other"),
+        dict(prompt="自定义指令"),
+        dict(answer="不应带上旧答案"),
+        dict(action="shorten"),
+        dict(action="shorten", answer="  "),
+        dict(action="shorten", answer="字" * 8001),
+    ]:
+        assert client.post(url, json=data | change).status_code == 422
+    assert client.post(url, json=dict(data, bank=42)).status_code == 403
+
+    async def invalid(*_):
+        return {"answers": [""]}
+
+    monkeypatch.setattr(model, "invoke", invalid)
+    assert client.post(url, json=data).status_code == 502
+    r = client.post(url, json=dict(data, action="shorten", answer="原文"))
+    assert r.status_code == 502 and "原文" not in r.text
+
+    async def disable(*_):
+        app.write("update banks set enabled=0 where id=1")
+        return {"answers": ["不再有权查看"]}
+
+    monkeypatch.setattr(model, "invoke", disable)
+    r = client.post(url, json=data)
+    assert r.status_code == 403 and "不再有权查看" not in r.text
+    assert client.post(url, json=data).status_code == 403

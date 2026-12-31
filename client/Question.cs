@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Text.RegularExpressions;
+using System.Text.Json.Serialization;
 using System.Linq;
 using System.Collections.Generic;
 
@@ -65,11 +66,23 @@ public record Question(string type, string stem, string[] options, int blanks = 
 }
 public record Result(Question question, string[] answers, string explanation, string source,
     string[]? ai_answers = null, string? ai_explanation = null, bool? answers_match = null,
-    bool options_from_bank = false, bool review_pending = false)
+    bool options_from_bank = false, bool review_pending = false, double? match_score = null,
+    Question? submitted_question = null)
 {
+    [JsonIgnore]
     public bool Disagrees => ai_answers is { Length: > 0 } && answers_match == false;
 
-    string Format(string[] values, int view)
+    // A bank hit keeps its own answers even when the AI agrees. A miss or
+    // shared AI job returns the model's answer in the primary field instead.
+    [JsonIgnore]
+    public string[]? AiAnswers => review_pending ? null : source switch
+    {
+        "题库" => ai_answers,
+        "AI" or "合并" => answers,
+        _ => null
+    };
+
+    internal string Format(string[] values, int view)
     {
         var q = question;
         string[] parts = values.Select((a, i) =>
