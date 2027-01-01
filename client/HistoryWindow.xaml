@@ -121,7 +121,7 @@
          <TextBlock Text="{Binding MatchLabel}" Style="{StaticResource Note}" VerticalAlignment="Center"/>
         </WrapPanel>
         <TextBox Text="{Binding BankText, Mode=OneWay}" AutomationProperties.Name="题库答案"/>
-        <TextBlock Text="字母按题库原顺序，请核对选项文字" Margin="0,4,0,0" Style="{StaticResource Note}"
+        <TextBlock Text="{Binding OrderNote}" Margin="0,4,0,0" Style="{StaticResource Note}"
                    Visibility="{Binding BankOrder, Converter={StaticResource Visible}}"/>
         <TextBox Text="{Binding BankExplanation, Mode=OneWay}" Style="{StaticResource Explanation}" AutomationProperties.Name="题库解析"/>
         <Border Style="{StaticResource Divider}"/>

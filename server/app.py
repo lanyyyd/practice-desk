@@ -1,24 +1,31 @@
 import asyncio, hashlib, hmac, os, secrets, sqlite3, time, json, io, base64
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Literal
 from fastapi import FastAPI, Depends, Request, HTTPException, Header
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.exceptions import RequestValidationError
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+import httpx
 from cryptography.fernet import Fernet
 from PIL import Image, ImageDraw
 from . import model
-from .matching import AmbiguousStem, Match, match_rows, same_answer
+from .matching import AmbiguousStem, QuestionIndex, same_answer, core, query_core
 from .questions import (
     Question,
     StemQuery,
+    PartialQuery,
+    capture_query,
+    V030_EXTRACT,
     DEMO,
     EXTRACT,
     V014_EXTRACT,
     SOLVE,
     fingerprint,
+    option_key,
+    typography,
     project,
     validate,
 )
@@ -38,7 +45,10 @@ DEFAULT = dict(
     solve=SOLVE,
 )
 db = None
+question_index = None
+provider = None
 jobs = {}
+active_visions = {}
 sessions = {}
 attempts = {}
 
@@ -67,6 +77,8 @@ def secret(p, salt=None):
 
 
 def save(bank, q, r):
+    global question_index
+    question_index = None
     write(
         "insert into questions(bank,exact,loose,question,result) values(?,?,?,?,?)",
         bank,
@@ -78,7 +90,8 @@ def save(bank, q, r):
 
 
 def init():
-    global db, cipher, config, gate
+    global db, cipher, config, gate, question_index
+    question_index = None
     HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
     f = HOME / "key"
     if not f.exists():
@@ -126,7 +139,7 @@ def init():
     config["models"] = list(config.get("models") or [])
     # Older installations persisted the then-default prompt with the key.
     # Leave custom prompts intact and upgrade only an exact default.
-    if config["extract"] == V014_EXTRACT:
+    if config["extract"] in (V014_EXTRACT, V030_EXTRACT):
         config["extract"] = EXTRACT
     gate = asyncio.Semaphore(config["parallel"])
     if not one("select 1 from users where admin=1"):
@@ -160,14 +173,22 @@ def with_initial_data(pw):
 
 @asynccontextmanager
 async def lifespan(app):
+    global provider
     init()
+    load_index()
+    provider = httpx.AsyncClient(
+        timeout=None, trust_env=False, limits=httpx.Limits(keepalive_expiry=40)
+    )
     yield
     for t in list(jobs.values()):
         t.cancel()
     await asyncio.gather(*list(jobs.values()), return_exceptions=True)
+    await provider.aclose()
+    provider = None
     db.close()
     sessions.clear()
     jobs.clear()
+    active_visions.clear()
     attempts.clear()
 
 
@@ -249,7 +270,7 @@ async def login(data: Login, request: Request):
     token = secrets.token_urlsafe(32)
     sessions[token] = (data.name, now + 28800)
     event(data.name, 0, "登录")
-    return dict(token=token, admin=bool(row["admin"]))
+    return dict(token=token, admin=bool(row["admin"]), all_banks=True)
 
 
 async def user(authorization: Annotated[str, Header()] = ""):
@@ -287,23 +308,26 @@ async def banks(u=Depends(user)):
     return shared_banks()
 
 
-def lookup(bank, q):
-    if isinstance(q, Question):
-        row = one(
-            "select result from questions where bank=? and exact=?",
-            bank,
-            fingerprint(q),
-        )
-        if row:
-            return Match(q, project(q, json.loads(row[0])), 1.0)
-    # A fragment may begin anywhere. Search the whole selected bank, including
-    # rows with different fingerprints or a different layout of the blanks.
-    return match_rows(
-        q,
-        db.execute(
-            "select question,result from questions where bank=? order by id", (bank,)
-        ),
+def search_enabled(bank):
+    return (
+        enabled(bank) if bank != 0 else one("select 1 from banks where enabled limit 1")
     )
+
+
+def load_index():
+    global question_index
+    if question_index is None:
+        question_index = QuestionIndex(
+            db.execute(
+                "select q.id,q.bank,q.exact,q.question,q.result from questions q "
+                "join banks b on b.id=q.bank where b.enabled order by q.id"
+            )
+        )
+    return question_index
+
+
+def lookup(bank, q, *, verify_edits=False):
+    return load_index().find(bank, q, verify_edits=verify_edits)
 
 
 async def work(bank, q, name, compare, cfg):
@@ -326,12 +350,69 @@ def finished(k, t):
         t.exception()
 
 
+@dataclass
+class VisionRequest:
+    bank: int
+    cfg: dict
+    key: tuple | None = None
+    task: asyncio.Task | None = None
+
+
+def run_once(key, factory, pending=None):
+    # A speculative review is scoped to a single upload. Even a fast result
+    # that already left jobs is reusable only after vision confirms this key.
+    if pending and pending.key == key:
+        task = pending.task
+        if not task.done() or (not task.cancelled() and not task.exception()):
+            return key, task, True
+    if key in jobs:
+        return key, jobs[key], True
+    task = jobs[key] = asyncio.create_task(factory())
+    task.add_done_callback(lambda t: finished(key, t))
+    return key, task, False
+
+
+def start_work(bank, target, name, cfg, learn, pending=None):
+    key = (bank, fingerprint(target), cfg["model"], cfg["effort"], learn)
+    return run_once(key, lambda: work(bank, target, name, not learn, cfg), pending)
+
+
+def start_confirmation(bank, q, choices, cfg, u, pending=None):
+    # The tentative OCR and the authoritative transcription must agree on all
+    # visible clues AND the ordered shortlist. Never use the nearest row alone.
+    key = (
+        "confirm",
+        u["token"],
+        bank,
+        cfg["model"],
+        cfg["effort"],
+        q.type,
+        getattr(q, "kind", None),
+        typography(q.stem),
+        tuple(q.options),
+        q.blanks,
+        tuple(hit.row_id for hit in choices),
+    )
+
+    async def confirm():
+        async with gate:
+            await user("Bearer " + u["token"])
+            for hit in choices:
+                ensure_available(hit)
+            event(u["name"], bank, "候选核对")
+            return await model.confirm(cfg, q, [x.question for x in choices])
+
+    return run_once(key, confirm, pending)
+
+
 def bank_response(hit, ai=None, submitted=None):
     out = dict(
         question=hit.question,
         source="题库",
         match_score=hit.score,
         options_from_bank=hit.options_from_bank,
+        text_only=hit.text_only,
+        matched_bank=dict(one("select id,name from banks where id=?", hit.bank)),
         **hit.result,
     )
     # An image may contain only a fragment. Preserve its transcription for
@@ -365,8 +446,7 @@ async def review_stream(hit, task, u, bank, submitted=None):
         ai = None
     try:
         await user("Bearer " + u["token"])
-        if not enabled(bank):
-            raise HTTPException(403, "题库已停用")
+        ensure_available(hit)
     except HTTPException as exc:
         yield line({"detail": exc.detail})
         return
@@ -431,7 +511,7 @@ class ModelRequest(BaseModel):
 
 
 def request_config(d: ModelRequest):
-    if not enabled(d.bank):
+    if not search_enabled(d.bank):
         raise HTTPException(403, "题库不存在或已停用")
     chosen = (d.model or "").strip()
     if config["key"] and chosen and chosen not in allowed_models():
@@ -439,7 +519,11 @@ def request_config(d: ModelRequest):
     effort = (d.effort or "").strip().lower() or model.DEFAULT_EFFORT
     if effort not in model.EFFORTS:
         raise HTTPException(422, "思考强度不可用，仅支持 minimal、low、high、max")
-    return config | {"model": chosen or config["model"], "effort": effort}
+    return config | {
+        "model": chosen or config["model"],
+        "effort": effort,
+        "_client": provider,
+    }
 
 
 class ShortAction(ModelRequest):
@@ -473,7 +557,7 @@ async def short_answer(d: ShortAction, u=Depends(user)):
         except ValueError:
             raise HTTPException(502, "AI 未返回有效的简答题答案，请重试") from None
     await user("Bearer " + u["token"])
-    if not enabled(d.bank):
+    if not search_enabled(d.bank):
         raise HTTPException(403, "题库已停用")
     return dict(question=q, source="AI", **result)
 
@@ -583,10 +667,105 @@ async def chat(d: ChatRequest, u=Depends(user)):
     )
 
 
+VisionId = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
+
+
+class VisionHint(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    vision_id: VisionId
+    question: Question | StemQuery | PartialQuery
+
+
+@api.post("/api/vision-hint")
+async def vision_hint(d: VisionHint, u=Depends(user)):
+    """Overlap an independent, read-only review with a pending image request."""
+    pending = active_visions.get((u["token"], d.vision_id))
+    if not pending or pending.task or gate.locked() or not search_enabled(pending.bank):
+        return {}
+    try:
+        hit = lookup(pending.bank, d.question, verify_edits=True)
+    except AmbiguousStem as exc:
+        if exc.candidates:
+            pending.key, pending.task, _ = start_confirmation(
+                pending.bank, d.question, exc.candidates, pending.cfg, u
+            )
+        return {}
+    # Even four visible options can accompany a truncated stem. Skip an
+    # extra solve only when the page is already the full known question.
+    if (
+        hit
+        and isinstance(d.question, Question)
+        and model.joint_vision(pending.cfg)
+        and same_visible_question(d.question, hit)
+    ):
+        return {}
+    if hit and hit.score >= 0.83:
+        pending.key, pending.task, _ = start_work(
+            hit.bank, hit.question, u["name"], pending.cfg, False
+        )
+    return {}
+
+
 class Query(ModelRequest):
     progressive: bool = False
-    question: Question | StemQuery | None = None
+    capture: bool = False
+    question: Question | StemQuery | PartialQuery | None = None
     image: str | None = Field(None, max_length=5800000)
+    vision_id: VisionId | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def prepare_capture(cls, data):
+        if (
+            isinstance(data, dict)
+            and data.get("capture") is True
+            and data.get("question")
+        ):
+            return {**data, "question": capture_query(data["question"])}
+        return data
+
+
+async def identify(bank, q, cfg, u, pending=None):
+    try:
+        return lookup(bank, q, verify_edits=bool(cfg["key"] and cfg["model"])), None
+    except AmbiguousStem as exc:
+        choices = exc.candidates
+        if not choices or not cfg.get("key") or not cfg.get("model"):
+            raise
+        # Only send a short list of plausible question texts. A model cannot
+        # override contradictory units, a negation or an invalid option set.
+        _, task, _ = start_confirmation(bank, q, choices, cfg, u, pending)
+        index, answer = await asyncio.shield(task)
+        if index is None:
+            raise
+        hit = choices[index]
+        ensure_available(hit)
+        return hit, answer
+
+
+def ensure_available(hit):
+    if not one(
+        "select 1 from questions q join banks b on b.id=q.bank "
+        "where q.id=? and b.id=? and b.enabled",
+        hit.row_id,
+        hit.bank,
+    ):
+        raise HTTPException(403, "题目已下架或题库已停用")
+
+
+def same_visible_question(q, hit):
+    """A complete page may include known chrome. A fragment needs a new review."""
+    target = hit.question
+    return (
+        not hit.text_only
+        and q.type == target.type
+        and q.blanks == target.blanks
+        and option_key(q) == option_key(target)
+        and (
+            fingerprint(q, True) == fingerprint(target, True)
+            or query_core(q.stem) == core(target.stem)
+        )
+    )
 
 
 @api.post("/api/resolve")
@@ -598,45 +777,90 @@ async def resolve(d: Query, u=Depends(user)):
     start = time.monotonic()
     name = u["name"]
     try:
-        q = d.question
+        q, vision_answer, pending = d.question, None, None
         if d.image:
             async with gate:
                 event(name, bank, "识图")
-                q = await model.extract(cfg, d.image)
-        hit = lookup(bank, q)
-        if not hit and isinstance(q, StemQuery):
+                ref = (u["token"], d.vision_id)
+                if (
+                    d.vision_id
+                    and cfg["key"]
+                    and cfg["model"]
+                    and ref not in active_visions
+                ):
+                    pending = active_visions[ref] = VisionRequest(bank, cfg)
+                try:
+                    q, vision_answer = await model.read_image(cfg, d.image)
+                finally:
+                    if pending:
+                        active_visions.pop(ref, None)
+        conflict = False
+        try:
+            hit, ai = await identify(bank, q, cfg, u, pending)
+        except AmbiguousStem:
+            # A valid independent answer to a complete image is still usable
+            # when the bank has conflicting records. Never store it as a fix.
+            if not vision_answer or not isinstance(q, Question):
+                raise
+            conflict = True
+            hit, ai = None, None
+        if not hit and not isinstance(q, Question):
             raise HTTPException(
                 422,
-                "截图内未包含题目" if d.image else "未匹配到题库，请补充题干或完整选项",
+                "截图内未包含题目"
+                if d.image and not d.capture
+                else "未匹配到题库，请补充题干或完整选项",
             )
-        if not hit and not config["key"]:
+        if not hit and not cfg["key"] and not vision_answer:
             raise HTTPException(503, "题库未命中，请管理员配置模型")
 
         target = hit.question if hit else q
         source = "题库" if hit else "AI"
-        ai = None
-        if config["key"]:
-            k = (bank, fingerprint(target), cfg["model"], cfg["effort"])
-            if k in jobs:
-                if not hit:
-                    source = "合并"
-            else:
-                t = jobs[k] = asyncio.create_task(
-                    work(bank, target, name, bool(hit), cfg)
+        # A partial OCR result can look like a complete 2- or 3-option question.
+        # It must never teach the bank or displace an independent review of the
+        # recovered full question. Global searches have no implicit destination.
+        learn = bool(
+            bank
+            and not hit
+            and not conflict
+            and isinstance(q, Question)
+            and not q.inferred
+            and (
+                not d.capture
+                and not d.image
+                or (
+                    not (q.type in ("single", "multi") and len(q.options) < 4)
+                    and q.stem.endswith(("。", "？", "?", "：", ":"))
+                    and query_core(q.stem) == core(q.stem)
                 )
-                t.add_done_callback(lambda t: finished(k, t))
+            )
+        )
+        if (
+            ai is None
+            and vision_answer
+            and isinstance(q, Question)
+            and (not hit or same_visible_question(q, hit))
+        ):
+            ai = project(target, vision_answer)
+            if learn and enabled(bank):
+                save(bank, q, ai)
+
+        if cfg["key"] and ai is None:
+            actual = hit.bank if hit else bank
+            _, task, shared = start_work(actual, target, name, cfg, learn, pending)
+            if shared and not hit:
+                source = "合并"
             if d.progressive and hit:
                 await user("Bearer " + u["token"])
-                if not enabled(bank):
-                    raise HTTPException(403, "题库已停用")
-                event(name, bank, source, (time.monotonic() - start) * 1000)
+                ensure_available(hit)
+                event(name, actual, source, (time.monotonic() - start) * 1000)
                 return StreamingResponse(
-                    review_stream(hit, jobs[k], u, bank, q if d.image else None),
+                    review_stream(hit, task, u, actual, q if d.image else None),
                     media_type="application/x-ndjson",
                     headers={"X-Accel-Buffering": "no"},
                 )
             try:
-                result, imported = await asyncio.shield(jobs[k])
+                result, imported = await asyncio.shield(task)
                 if not hit and imported:
                     hit = lookup(bank, q)
                     if hit:
@@ -645,19 +869,23 @@ async def resolve(d: Query, u=Depends(user)):
             except (ValueError, HTTPException, TimeoutError):
                 if not hit:
                     raise
-                event(name, bank, "AI 复核失败")
+                event(name, actual, "AI 复核失败")
 
         await user("Bearer " + u["token"])
-        if not enabled(bank):
+        if hit:
+            ensure_available(hit)
+        elif not search_enabled(bank):
             raise HTTPException(403, "题库已停用")
-        event(name, bank, source, (time.monotonic() - start) * 1000)
+        event(
+            name, hit.bank if hit else bank, source, (time.monotonic() - start) * 1000
+        )
         if hit:
             return bank_response(hit, ai, q if d.image else None)
         return dict(question=target, source=source, **ai)
     except AmbiguousStem as e:
         event(name, bank, "失败")
         raise HTTPException(
-            422, "截图内未包含题目" if d.image else str(e)
+            422, "截图内未包含题目" if d.image and not d.capture else str(e)
         ) from None
     except (ValueError, HTTPException) as e:
         event(name, bank, "失败")
@@ -711,6 +939,8 @@ class Bank(BaseModel):
 
 @api.post("/api/bank")
 async def edit_bank(d: Bank, u=Depends(admin)):
+    global question_index
+    question_index = None
     if not d.name.strip():
         raise HTTPException(422, "请填写名称")
     if d.id:
@@ -824,6 +1054,8 @@ async def listing(bank: int, search: str = "", skip: int = 0, u=Depends(admin)):
 
 @api.post("/api/remove/{qid}")
 async def remove(qid: int, u=Depends(admin)):
+    global question_index
+    question_index = None
     write("delete from questions where id=?", qid)
     event(u["name"], 0, "下架题目 " + str(qid))
     return {}

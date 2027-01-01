@@ -15,7 +15,6 @@ using System.Windows.Media;
 using System.Windows.Threading;
 using Forms = System.Windows.Forms;
 using Drawing = System.Drawing;
-using System.Security.Cryptography;
 using System.Threading;
 using ScreenApi = Desk.Capture;
 namespace Desk;
@@ -26,7 +25,7 @@ public partial class MainWindow : Window
     const int HotkeyMessage = 0x0312;
     const int HotkeyId = 0x5044;
 
-    readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(400) };
+    readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(125) };
     readonly TextBlock label = new() { TextWrapping = TextWrapping.Wrap, MaxWidth = 460, Padding = new Thickness(10), FontWeight = FontWeights.Medium };
     readonly TextBlock stateLabel = new()
     {
@@ -173,6 +172,9 @@ public partial class MainWindow : Window
             throw new InvalidOperationException("Status text did not follow the answer ink color");
         Ink.SelectedIndex = 0;
         using var baseline = new Drawing.Bitmap(100, 70, Drawing.Imaging.PixelFormat.Format32bppRgb);
+        var originalKey = ScreenApi.FrameKey(baseline);
+        if (originalKey != ScreenApi.FrameKey(baseline))
+            throw new InvalidOperationException("Stable screenshot hash changed");
         using var screen = (Drawing.Bitmap)baseline.Clone();
         using (var g = Drawing.Graphics.FromImage(screen))
             g.FillRectangle(Drawing.Brushes.White, 20, 10, 30, 30);
@@ -185,7 +187,7 @@ public partial class MainWindow : Window
         if (!ScreenApi.SameExceptTint(baseline, screen))
             throw new InvalidOperationException("Hover tint was treated as a new question");
         screen.SetPixel(99, 69, Drawing.Color.White);
-        if (ScreenApi.SameExceptTint(baseline, screen))
+        if (ScreenApi.SameExceptTint(baseline, screen) || ScreenApi.FrameKey(screen) == originalKey)
             throw new InvalidOperationException("Contrasting content change was lost");
         // Send an image through the HTTP reader and the real WPF presentation
         // code, with a deterministic local handler on the Windows runner.
@@ -210,6 +212,11 @@ public partial class MainWindow : Window
             Flush();
             if (!popup.IsVisible || label.Text != "题库答案：B 北京\nAI答案：A 广州")
                 throw new InvalidOperationException("Image result did not reach popup. " + Status.Text);
+            current = current! with { text_only = true, options_from_bank = true };
+            Present();
+            Flush();
+            if (!popup.IsVisible || label.Text != "题库答案：北京\nAI答案：广州")
+                throw new InvalidOperationException("Clipped screenshot used an unverified letter");
         }
         finally { http = original; }
         Stop();
@@ -345,7 +352,12 @@ public partial class MainWindow : Window
             chatHttp.DefaultRequestHeaders.Authorization = new("Bearer", loginToken);
             var banks = await Request<BankItem[]>(http, "api/banks");
             await LoadModelsAsync();
+            if (banks.Length > 1 && d.TryGetProperty("all_banks", out var all) && all.ValueKind == JsonValueKind.True)
+                banks = [new BankItem(0, "全题库 · 所有启用科目"), .. banks];
             Bank.ItemsSource = banks; Bank.SelectedIndex = banks.Length > 0 ? 0 : -1;
+            // Load the two local models before the first screenshot. A model
+            // installation failure still leaves web text and vision available.
+            _ = Task.Run(() => { try { _ = ocr.Value; } catch (Exception) { } });
             historyStore = new HistoryStore(root, account);
             history = historyStore.History;
             Session.Visibility = Exit.Visibility = HistoryButton.Visibility = Visibility.Visible; LoginPanel.Visibility = Visibility.Collapsed;
@@ -829,40 +841,56 @@ public partial class MainWindow : Window
 
     // ---------- page monitoring ----------
 
+    Task<Question?> LocalProbe(Drawing.Bitmap bmp, int selected, CancellationToken token)
+    {
+        var clone = (Drawing.Bitmap)bmp.Clone();
+        return Task.Run(() =>
+        {
+            using (clone)
+            {
+                try
+                {
+                    var text = ocr.Value.Read(clone, out bool missing, token);
+                    return Question.ParseOcr(text, selected, missing);
+                }
+                catch (Exception) { return null; }
+            }
+        });
+    }
+
     async Task<Question?> RecognizeAsync(int mode, int selected, Drawing.Bitmap bmp, long seq)
     {
         if (mode == 2) return null;
-        if (mode == 0)
+        var token = cancel.Token;
+        var local = LocalProbe(bmp, selected, token);
+        if (mode == 0 && BoundWindowActive())
         {
-            // Automatic mode: local OCR first, UI Automation as fallback.
-            try
+            // UI Automation often has the complete page text before OCR has
+            // loaded. Race the two locally. Never upload a screenshot here.
+            var a = area; var h = target;
+            async Task<Question?> PageText()
             {
-                var clone = (Drawing.Bitmap)bmp.Clone();
-                var text = await Task.Run(() => { using (clone) return ocr.Value.Read(clone); });
-                if (!revision.Accept(seq)) return null;
-                return Question.ParseOcr(text, selected);
+                try
+                {
+                    var text = await Task.Run(() => ScreenApi.VisibleText(h, a))
+                        .WaitAsync(TimeSpan.FromMilliseconds(650), token);
+                    return Question.Parse(text, selected, lookup: true);
+                }
+                catch (Exception) { return null; }
             }
-            catch (Exception)
-            {
-                if (!revision.Accept(seq)) return null;
-            }
-            try
-            {
-                var a = area; var h = target;
-                string text = await Task.Run(() => ScreenApi.VisibleText(h, a)).WaitAsync(TimeSpan.FromMilliseconds(1300));
-                if (!revision.Accept(seq)) return null;
-                return Question.Parse(text, selected);
-            }
-            catch (Exception ex)
-            {
-                if (!revision.Accept(seq)) return null;
-                throw new FormatException(ex.Message);
-            }
+            var page = PageText();
+            var first = await Task.WhenAny(local, page);
+            if (!revision.Accept(seq)) return null;
+            var quick = await first;
+            if (quick != null && (first == local && quick.type != "partial" ||
+                quick.type is "single" or "multi" && quick.options.Length >= 4 ||
+                quick.type == "judge" && quick.options.Length == 2))
+                return quick;
+            var second = await (first == local ? page : local);
+            if (second != null && (quick == null || second.type != "partial")) return second;
+            if (quick != null) return quick;
         }
-        var copy = (Drawing.Bitmap)bmp.Clone();
-        var ocrText = await Task.Run(() => { using (copy) return ocr.Value.Read(copy); });
-        if (!revision.Accept(seq)) return null;
-        return Question.ParseOcr(ocrText, selected);
+        return await local ?? throw new FormatException("截图内未包含题目");
     }
 
     async void Tick(object? sender, EventArgs e)
@@ -894,8 +922,7 @@ public partial class MainWindow : Window
             bool overlay = popup.IsVisible;
             if (overlay && cleanFrame != null)
                 ScreenApi.IgnoreOverlay(bmp, cleanFrame, area, output.Bounds);
-            var png = ScreenApi.Png(bmp);
-            var hash = Convert.ToHexString(SHA256.HashData(png));
+            var hash = ScreenApi.FrameKey(bmp);
             bool changed = hash != previous;
             // Compare to the original clean frame, not to consecutive tinted
             // frames. A gradual transition must not move the baseline.
@@ -940,7 +967,7 @@ public partial class MainWindow : Window
             var id = q == null ? hash : JsonSerializer.Serialize(q);
             if (id == lastQuestion && current is { review_pending: false }) { Present(); ClearStatus(seq); return; }
             lastQuestion = id; current = null;
-            await Resolve(q, q == null ? Convert.ToBase64String(png) : null, seq, true);
+            await Resolve(q, q == null ? Convert.ToBase64String(ScreenApi.Png(bmp)) : null, seq, true, frame: bmp);
         }
         catch (Exception ex) { Fail(ex.Message); }
     }
@@ -979,6 +1006,13 @@ public partial class MainWindow : Window
                 if (!revision.Accept(seq)) return;
                 cleanFrame?.Dispose();
                 cleanFrame = (Drawing.Bitmap)bmp.Clone();
+                // Install the forced-capture baseline before OCR/network I/O.
+                // Otherwise the next timer tick can cancel this exact request.
+                if (forced)
+                {
+                    previous = sent = ScreenApi.FrameKey(bmp);
+                    active = true;
+                }
                 ScheduleCaptureStatus(seq);
                 var mode = Mode.SelectedIndex; var selected = Kind.SelectedIndex;
                 Question? q = null;
@@ -997,15 +1031,8 @@ public partial class MainWindow : Window
                 }
                 if (!revision.Accept(seq)) return;
                 var image = q == null ? Convert.ToBase64String(ScreenApi.Png(bmp)) : null;
-                await Resolve(q, image, seq, false, preserve: true);
-                // Keep the automatic monitor baseline in sync so this exact
-                // page is treated as already answered by the timer.
-                if (!manualRunning && seq == revision.Current)
-                {
-                    var hash = Convert.ToHexString(SHA256.HashData(ScreenApi.Png(bmp)));
-                    previous = sent = hash;
-                    lastQuestion = q == null ? hash : JsonSerializer.Serialize(q);
-                }
+                if (forced) lastQuestion = q == null ? sent : JsonSerializer.Serialize(q);
+                await Resolve(q, image, seq, forced, preserve: true, frame: bmp);
             }
         }
         catch (FormatException)
@@ -1034,10 +1061,10 @@ public partial class MainWindow : Window
     async void Submit(object sender, RoutedEventArgs e)
     {
         Stop();
-        try { var q = Question.Parse(Manual.Text, Kind.SelectedIndex); await Resolve(q, null, revision.Current, false); }
+        try { var q = Question.Parse(Manual.Text, Kind.SelectedIndex, lookup: true); await Resolve(q, null, revision.Current, false); }
         catch (Exception ex) { Status.Text = ex.Message; }
     }
-    async Task Resolve(Question? question, string? image, long seq, bool auto, bool preserve = false)
+    async Task Resolve(Question? question, string? image, long seq, bool auto, bool preserve = false, Drawing.Bitmap? frame = null)
     {
         if (Bank.SelectedItem is not BankItem item) { Status.Text = "请先选择科目"; return; }
         Status.Text = image == null ? "查询中…" : "正在识别截图并查询答案…";
@@ -1049,10 +1076,12 @@ public partial class MainWindow : Window
         var request = ++copyRequest;
         var book = history;
         var entry = book.Begin(item, question, model, effort);
+        int selected = Kind.SelectedIndex;
         try
         {
             await foreach (var r in AnswerFeed.Read(http, item.id, question, image, token, model, effort,
-                () => PostUploaded(seq)))
+                () => PostUploaded(seq), capture: auto || preserve || question?.inferred == true,
+                localHint: image != null && frame != null ? ct => LocalProbe(frame, selected, ct) : null))
             {
                 if (token.IsCancellationRequested || book != history) return;
                 book.Receive(entry, r);
@@ -1154,7 +1183,8 @@ public partial class MainWindow : Window
         label.Foreground = stateLabel.Foreground = InkBrush();
         popup.Background = new SolidColorBrush(Color.FromArgb((byte)(255 * OpacitySlider.Value / 100), 255, 255, 255));
         string source = current.review_pending ? "题库 · AI 复核中" : current.Disagrees ? "题库与 AI 不同" : current.answers_match == true ? "题库与 AI 一致" : current.source;
-        Status.Text = "答案来源 · " + source + (current.options_from_bank ? "　字母按题库顺序，请核对选项文字。" : "　拖动文字调整位置。");
+        Status.Text = "答案来源 · " + source + (current.text_only ? "　页面选项不完整，请按答案文字核对。" :
+            current.options_from_bank ? "　字母按题库顺序，请核对选项文字。" : "　拖动文字调整位置。");
         bool opening = !answerVisible || !popup.IsVisible;
         answerVisible = true;
         label.Visibility = Visibility.Visible;

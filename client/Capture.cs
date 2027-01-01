@@ -8,6 +8,8 @@ using System.Windows.Automation;
 using System.Collections.Generic;
 using System.IO;
 using System.Buffers;
+using System.Security.Cryptography;
+using System.Threading;
 namespace Desk;
 
 static class Capture
@@ -76,6 +78,28 @@ static class Capture
         g.CopyFromScreen(r.Location, Point.Empty, r.Size);
         return b;
     }
+    // Change detection runs many times per second. Hash the pixel buffer
+    // directly and encode PNG only when actually sending an image.
+    public static string FrameKey(Bitmap frame)
+    {
+        var rect = new Rectangle(Point.Empty, frame.Size);
+        int width = frame.Width * 4, length = width * frame.Height;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(length);
+        BitmapData? data = null;
+        try
+        {
+            data = frame.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+            if (data.Stride == width) Marshal.Copy(data.Scan0, buffer, 0, length);
+            else for (int y = 0; y < frame.Height; y++)
+                Marshal.Copy(data.Scan0 + y * data.Stride, buffer, y * width, width);
+            return Convert.ToHexString(SHA256.HashData(buffer.AsSpan(0, length)));
+        }
+        finally
+        {
+            if (data != null) frame.UnlockBits(data);
+            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        }
+    }
     public static byte[] Png(Bitmap b)
     {
         using var m = new MemoryStream(); b.Save(m, ImageFormat.Png); return m.ToArray();
@@ -102,7 +126,9 @@ sealed class LocalOcr : IDisposable
     readonly OcrEngine engine = new(AppContext.BaseDirectory);
     public void Dispose() => engine.Dispose();
 
-    public string Read(Bitmap image)
+    public string Read(Bitmap image) => Read(image, out _);
+
+    public string Read(Bitmap image, out bool missing, CancellationToken token = default)
     {
         var pixels = new byte[image.Width * image.Height * 4];
         var data = image.LockBits(new Rectangle(0, 0, image.Width, image.Height),
@@ -113,6 +139,6 @@ sealed class LocalOcr : IDisposable
                 Marshal.Copy(data.Scan0 + data.Stride * y, pixels, y * image.Width * 4, image.Width * 4);
         }
         finally { image.UnlockBits(data); }
-        return engine.Read(pixels, image.Width, image.Height);
+        return engine.Read(pixels, image.Width, image.Height, out missing, token);
     }
 }

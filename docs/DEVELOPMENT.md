@@ -1,11 +1,11 @@
 # 开发和验证
 
 - server/app.py 提供 FastAPI 路由、SQLite 初始化、权限和任务合并。数据目录只存在于服务器。题目、答案、账号、活动日志和模型设置持久化。密钥使用 Fernet 加密，主密钥为数据目录中的 key。会话 8 小时有效，保存在服务端进程内。
-- server/questions.py 提供题型校验、提示词、规范化与答案重排。所有选项按当前页面顺序构成字符串数组。题目指纹包含题型、题干、空数与选项集合，顺序敏感题保留原序。仅查询可使用 StemQuery，导入仍需完整题面。
-- server/matching.py 在指纹未命中时遍历所选科目。比较规范化后的完整题干、连续子串与少量识别误差。片段至少保留 4 个有效字符，其中至少 2 个在套话以外。优先完整、覆盖更高的匹配，保护数值、符号和否定词。候选同分且答案或选项不同会提示补充题面。
-- server/model.py 支持 OpenAI 兼容 Chat Completions 和图片 data URL。识图与解题分开调用，识图仅转录题面。图片在内存重新编码，无持久截图。自有服务不会控制外部供应商的保存策略。
+- server/questions.py 提供题型校验、提示词、规范化与答案重排。所有选项按当前页面顺序构成字符串数组。题目指纹包含题型、题干、空数与选项集合，顺序敏感题保留原序。StemQuery 和 PartialQuery 只用于检索。导入仍需完整题面。
+- server/matching.py 在服务启动时建立已启用题目的指纹、连续双字和选项索引。新增、停用、改名或下架后，下一次查询会重建索引。检索时按词组稀有度和选项重合度选出最多 48 条，再核对局部题干、题型、空数、选项、否定词、数字、单位、运算符和方向。遇到可区分的相近题或文字误差，模型可在最多五个候选中选一个或放弃。若相同的可见内容无法区分冲突题目，则不选择题库答案。
+- server/model.py 支持 OpenAI 兼容 Chat Completions 和图片 data URL。模型连接在服务生命周期内复用。默认提示词下，完整图片一次转录并独立答题。若只看到片段，先还原完整题目，再以该题面独立解题。核对候选时可以在同一轮独立回答选中的整题。自定义识图与解题提示词保持兼容。图片在内存中转码，服务端不保存截图。请另行确认服务商的数据保留策略。
 - server/static 为原生 HTML、CSS、JavaScript，无打包依赖。管理接口仅对 admin 开放。脚本通过 Bearer 令牌访问，不将令牌写入本地存储。
-- client 为 .NET 10 WPF，使用 WinForms 框选、Windows UI Automation 和 ONNX Runtime。题区内容变化会立即使之前的结果失效，两帧相同再读取，回显前再次检查画面、窗口和版本。首次登录后使用服务端返回的题库 ID。悬浮窗由独立文字层和状态层组成，状态层颜色跟随答案文字颜色，状态依次为“正在截图”“正在上传”“思考中..”；上传完成由自定义 HttpContent 写流回调触发。自动模式优先本地 OCR，失败后再用 UI Automation 文本；OCR 命中题库时先展示题库答案并等待 NDJSON 第二行 AI 复核结果。AI 识图返回 422「截图内未包含题目」时只显示状态提示并保持监测，不触发 Fail。暂停按钮在暂停后切换为“继续”，再次点击按原触发方式恢复。手动模式通过 RegisterHotKey 注册全局快捷键，只按需截取预设区域，不运行画面监测计时器，旧答案保留到新结果替换。v0.3.0 起自动监测同样注册快捷键：`WndProc` 在非手动且计时器运行时调用 `ManualCaptureAsync(forced: true)` 立即截图，结束后把 `previous/sent/lastQuestion` 同步为当前帧，避免计时器重复提交同一页面；运行中修改快捷键会立即重新注册，注册失败仅提示。悬浮窗字号滑块默认 12、范围 6–36。
+- client 为 .NET 10 WPF，使用 WinForms 框选、Windows UI Automation 和 ONNX Runtime。自动监测每 125 毫秒取样，直接比较像素摘要，连续两帧稳定后开始读取。回显前再次检查窗口、画面和版本。自动识别同时读取可访问文本与本地 OCR。手动触发使用全局快捷键，预设选区后按需截图，旧答案在新结果显示后替换。自动监测期间按快捷键也能立即截图，开始识别前会更新监测基线，避免下一次取样取消请求。
 - POST /api/login 接收 name、password。GET /api/banks 列出可用科目。GET /api/models 返回管理员预设、允许客户端切换的模型列表与默认模型，并返回所有模型开放思考强度 `efforts`（v0.2.9 起为 `minimal`、`low`、`high`、`max`）与 `default_effort`（`low`）。POST /api/resolve 接收 bank 与 question 或 image，后两者二选一；可选 model 字段须属于预设模型列表，否则返回 422；可选 effort 字段须为 minimal、low、high、max 之一（大小写不敏感），省略或留空按 low 处理，其他值返回 422。question 字段为 type、stem、options、blanks、complete。image 为 PNG 或 JPEG 的 Base64 字符串。HTTP 请求直接等待共享任务，无需单独轮询；相同题目按所选模型与思考强度分别合并，不同模型或不同强度不会互相复用答案。
 - 账号注册、停用和密码修改使用 /api/users。题库编辑、检索和下架分别为 /api/bank、/api/questions 和 /api/remove/{id}。/api/config 保存配置，models 字段为客户端可选模型列表。/api/admin/models 使用表单中的 Base URL 和 API Key 请求提供商 /models，返回可选模型供后台勾选，不落库。/api/test/text 和 /api/test/vision 测试真实提供商。
 
@@ -21,13 +21,17 @@
 
 ## 查询入参和答案比较
 
-可向 `POST /api/resolve` 发送 `{"bank":1,"question":{"type":"stem","stem":"中国的首都"}}`。省略 type 或使用无选项的 single、multi 也支持片段查询。查询片段未命中时返回 422，不直接将片段发给模型或保存为新题。图片请求若识图结果不完整、无有效题干或仅有的题干片段未命中题库，统一返回 422 且 detail 为“截图内未包含题目”，桌面端据此在悬浮窗提示并继续监测；文字片段未命中仍返回“未匹配到题库，请补充题干或完整选项”。完整题目未命中仍可按原流程解题和入库。
+登录响应含 `all_banks=true` 的服务端支持用 `bank=0` 搜索全部启用科目。还可以传入单科 ID。检索不会跨越所选范围。全题库未命中的完整题可由 AI 回答，但不会自动入库。
 
-响应继续提供 question、answers、source 和 explanation，命中时是题库内容。若 options_from_bank 为 true，返回的选项为题库顺序。配置模型后，服务端只发送完整题面供 AI 复核。成功时增加 ai_answers、ai_explanation 和 answers_match。复核不会写入或纠正题库。选择题先按选项原文映射到页面顺序，判断题统一真值，填空按空位逐项比对，简答仅忽略排版与句末标点的部分差异。没有有效的复核结果时不返回这些 AI 字段。
+例如，向 `POST /api/resolve` 发送 `{"bank":0,"capture":true,"question":{"type":"partial","kind":"single","stem":"设置浮动控制面板的颜色深浅。","options":["常规"]}}`。只查题干时可使用 `type="stem"`。截图中的单选、多选类型未标明时，客户端可在默认单选题上附加 `inferred=true`。明确标为残缺的题目仅用于检索。完全没有题目或不足以区分候选时会返回 422。完整图片有独立解答，但题库答案冲突时，只返回 AI 结果。
+
+AI 直接识图可附带随机的 32 位小写十六进制 `vision_id`。同一登录会话可在图像请求期间向 `POST /api/vision-hint` 发送同一 ID 和 `question`。该接口不接收图片或答案，不返回题库内容。并发有空位时最多提前启动一次只读复核。只有正式识图匹配到同一科目与题目时才能复用解题结果。核对候选还要求相同的可见文字、选项和有序候选 ID。图片请求结束后，线索不再有效。
+
+命中时返回 `question`、`answers`、`source`、`explanation`、`match_score` 和 `matched_bank`。若 `options_from_bank` 为 true，选项按题库顺序返回。若 `text_only` 为 true，悬浮窗和历史答案不显示字母。AI 答案通过校验后增加 `ai_answers`、`ai_explanation` 和 `answers_match`。选择题按内容映射，判断题统一真值，填空按空位逐项比对，简答仅忽略排版与句末标点的部分差异。复核不改写题库。客户端发送 `progressive=true` 时，需单独等待的复核使用 NDJSON，先显示题库答案，再更新同一条记录。若两份结果已经齐全，则直接返回 JSON。
 
 v0.2.6 起桌面端在答题历史窗口提供 `/api/chat` 对话，并通过主窗口单独的 20 分钟超时客户端发送，避免长回复受 195 秒解题超时影响。客户端聊天请求包含当前模型、思考强度与完整消息上下文（含图片 data URL）。
 
-桌面端请求包含 `progressive: true`。命中并启用复核时，服务端以 `application/x-ndjson` 发送两行 JSON，首行有 `review_pending: true`，第二行包含最终结果。复核失败时保留题库答案，权限失效时返回 detail。其余情况和旧客户端继续使用单个 JSON 响应。桌面端同时兼容两种响应。v0.2.0 起桌面端可附加可选 `model` 字段，服务端按该模型创建或复用该模型对应的解题任务。v0.2.1 起可再附加可选 `effort` 字段（minimal、low、high、max，默认 low；v0.2.9 起支持 minimal），服务端将该值作为 `reasoning_effort` 传给 OpenAI 兼容接口，并按“模型 + 思考强度”隔离解题任务；桌面端登录后读取 `efforts` 与 `default_effort`，在本机保存上次选择。
+桌面端请求包含 `progressive: true`。命中并需要等待单独复核时，服务端以 `application/x-ndjson` 发送两行 JSON，首行有 `review_pending: true`，第二行包含最终结果。复核失败时保留题库答案，权限失效时返回 detail。其余情况和旧客户端继续使用单个 JSON 响应。桌面端同时兼容两种响应。v0.2.0 起桌面端可附加可选 `model` 字段，服务端按该模型创建或复用该模型对应的解题任务。v0.2.1 起可再附加可选 `effort` 字段（minimal、low、high、max，默认 low；v0.2.9 起支持 minimal），除 minimal 以外，服务端将所选值作为 `reasoning_effort` 传给 OpenAI 兼容接口。不同模型或强度使用独立任务。桌面端登录后读取 `efforts` 与 `default_effort`，在本机保存上次选择。
 
 ## 答题历史与简答题（v0.2.4）
 
@@ -60,9 +64,12 @@ dotnet run --project tests/Ocr -c Release -- dist/samples
 python tests/Ocr/samples.py dist/holdout --holdout
 dotnet run --project tests/Ocr -c Release -- dist/holdout
 python -m tests.Ocr.fragments
+python -m tests.Ocr.latency
 ~~~
 
-最后一条命令渲染 40 张题干截图，覆盖 15、18、20、24 像素字号、有无题型、完整题面及换序选项。它调用客户端 OCR 和解析器，用临时数据库验证 /api/resolve 返回的原题、答案和选项顺序。未调用外部模型。
+`fragments` 渲染 60 张截图，覆盖 15、18、20、24 像素字号、标题和序号、截断题干、部分选项、完整题面与选项换序。它调用客户端 OCR 和解析器，用临时数据库验证 /api/resolve 返回的原题、答案、选项顺序和字母显示条件。
+
+`latency` 在临时单进程服务里创建 1,300 道题。用 16、20、24 像素字号渲染完整题、片段和需要核对的带干扰题面，分别测试本地 OCR 与直接识图。客户端实际运行 ONNX、HTTP、NDJSON 和答案格式化，每次模型调用以固定 1 秒延迟和预设响应代替。输出从已有截图到第一份可显示答案和最终答案的毫秒数。该测试不含屏幕取样与 PNG 编码、真实公网与模型、窗口状态检查或 WPF 绘制，不能用于承诺实机延迟。
 
 测试直接运行客户端的 C# OCR 引擎和题目解析器。核对题型、题干、每个选项及顺序，只统一中英文问号和填空标记。只要有一道未匹配，命令就返回非零。v0.2.5 升级为 PP-OCRv6 Small（RapidOCR 3.10.0 ONNX）后，在 Linux Chromium 环境下开发样本 20 题共 60 张全部匹配、独立样本 30 张全部匹配、题干片段与选项换序 40/40 全部匹配；同一客户端引擎下 PP-OCRv5 Mobile 在开发样本为 59/60，平均每张识别约 100 ms，v6 Small 约 140 ms。此结果不等于实际网站准确率，系统字体和缩放也会影响结果。
 

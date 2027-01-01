@@ -117,6 +117,21 @@ Check(!AnswerVisibility.SameExceptTint(original, [255, 255, 255, 0]));
 Console.WriteLine("Two-second display, transient refresh and hover tint tests OK");
 
 var tail = "设置浮动控制面板的颜色深浅。";
+var noisy = Question.ParseOcr("图形设计 - Microsoft Edge\n章节练习\n姓名：示例\n倒计时 01:23:12 | 第 12 题 / 共 20 题 【单选题】（本题 1 分）" + tail +
+    "\nA. 常规\nB. 单位与标尺\nC. 性能\nD. 用户界面 下一题", 0);
+Check(noisy.type == "single" && !noisy.inferred && noisy.stem == tail && noisy.options[3] == "用户界面");
+Check(Question.ParseOcr("3.14 是什么数？（2分）", 0).stem == "3.14 是什么数？");
+Check(Question.ParseOcr("12. " + tail + "\nA. 常规\nB. 性能", 0).inferred);
+var crop = Question.ParseOcr("单选题\n" + tail + "\nB. 常规\nD. 用户界面", 0);
+Check(crop.type == "partial" && crop.kind == "single" && crop.options.Length == 2);
+Check(Question.ParseOcr(tail + "\nC. 性能", 0).type == "partial");
+Check(Question.ParseOcr("A. 常规\nB. 性能\nC. 用户界面", 0).type == "partial");
+Check(Question.ParseOcr(tail, 0, missing: true).type == "partial");
+foreach (string invalid in new[] { tail + "\nA. 甲\nB. 乙\nA. 丙", tail + "\nA. 甲\nB. 乙\n第2题 另一道题" })
+{
+    try { Question.ParseOcr(invalid, 0); throw new Exception("Mixed options accepted"); }
+    catch (FormatException) { }
+}
 var fragment = Question.Parse(tail, 0);
 Check(fragment.type == "stem" && fragment.stem == tail && fragment.options.Length == 0);
 Check(Question.ParseOcr("单选题\n" + tail, 0).type == "single");
@@ -132,6 +147,16 @@ var fromServer = System.Text.Json.JsonSerializer.Deserialize<Result>("""
     """)!;
 Check(fromServer.Render(0) == "B 用户界面");
 var split = fromServer with { ai_answers = ["常规"], answers_match = false, options_from_bank = false };
+var noLetter = split with { options_from_bank = true, text_only = true, matched_bank = new BankItem(7, "设计") };
+Check(noLetter.Render(0) == "题库答案：用户界面\nAI答案：常规");
+var across = new AnswerHistory();
+var partialEntry = across.Begin(new BankItem(0, "全题库"), crop, null, null);
+across.Receive(partialEntry, noLetter);
+Check(partialEntry.Header.Contains("设计") && partialEntry.Turn.Bank.id == 7 &&
+      partialEntry.BankText == "用户界面" && partialEntry.AiText == "常规" &&
+      partialEntry.SentText.Contains("· 常规") && !partialEntry.SentText.Contains("A.") &&
+      !partialEntry.MatchedText.Contains("A.") && partialEntry.OrderNote.Contains("按答案文字"));
+Console.WriteLine("Header cleanup, clipped options, inferred types, global history and safe answer labels OK");
 Check(split.Render(0) == "题库答案：B\nAI答案：A");
 Check(split.Render(1) == "题库答案：B 用户界面\nAI答案：A 常规");
 Check(split.Render(2).Contains("题库说明") && split.Render(2).Contains("复核说明"));

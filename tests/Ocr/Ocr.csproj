@@ -9,5 +9,6 @@
     <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.22.1" />
     <Compile Include="../../client/OcrEngine.cs" Link="OcrEngine.cs"/>
     <Compile Include="../../client/Question.cs" Link="Question.cs"/>
+    <Compile Include="../../client/AnswerFeed.cs" Link="AnswerFeed.cs"/>
   </ItemGroup>
 </Project>

@@ -40,6 +40,11 @@ def render(folder, question):
     examples = [(lines, opts) for lines in screens] + [
         (["单选题", stem, *labeled(opts)], opts),
         (["单选题", tail, *labeled(swapped)], swapped),
+        (["章节练习", "第 12 题 " + tail, "下一题"], opts),
+        (["单选题", "13. " + tail + "（2分）", "B. 常规", "D. 用户界面"], opts),
+        (["图形图像处理", "第 3 题 " + tail, "A. 单位与标尺"], opts),
+        (["单选题", tail, "B. 性能", "C. 常规", "下一题"], opts),
+        (["第 5 题", "设置浮动控制面板的颜色深"], opts),
     ]
     with sync_playwright() as p:
         browser = p.chromium.launch(executable_path=os.getenv("CHROMIUM"))
@@ -98,13 +103,16 @@ def main(folder):
             if not row.startswith(b"{"):
                 continue
             sample = json.loads(row)
-            payload = dict(bank=1, question=sample["question"])
+            payload = dict(bank=0, capture=True, question=sample["question"])
             result = c.post("/api/resolve", json=payload)
             assert result.status_code == 200, (sample, result.text)
             data = result.json()
             assert data["source"] == "题库" and data["answers"] == ["用户界面"], sample
             assert data["question"]["stem"] == original.stem, sample
             assert data["question"]["options"] == expected.pop(sample["file"]), sample
+            assert data["text_only"] == (len(sample["question"]["options"]) != 4), (
+                sample
+            )
         assert not expected, expected
         print(
             f"Local OCR through /api/resolve: {total}/{total} matched with correct option order"

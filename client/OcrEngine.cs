@@ -4,6 +4,8 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
 
@@ -17,7 +19,7 @@ internal sealed class OcrEngine : IDisposable
     static readonly float[] Mean = [0.485f, 0.456f, 0.406f], Std = [0.229f, 0.224f, 0.225f];
     public OcrEngine(string folder)
     {
-        using var settings = new SessionOptions { IntraOpNumThreads = 2, InterOpNumThreads = 1 };
+        using var settings = new SessionOptions { IntraOpNumThreads = 1, InterOpNumThreads = 1 };
         reader = new InferenceSession(Path.Combine(folder, "ocr.onnx"), settings);
         alphabet = new[] { "" }.Concat(reader.ModelMetadata.CustomMetadataMap["character"].Split('\n')).Append(" ").ToArray();
         if (alphabet.Length != reader.OutputMetadata.First().Value.Dimensions.Last())
@@ -30,7 +32,7 @@ internal sealed class OcrEngine : IDisposable
     // Bilinear resize from packed BGRX, then per-channel model normalization.
     static DenseTensor<float> Prepare(byte[] pixels, int stride, Rectangle crop, int w, int h, bool detect)
     {
-        int width = detect ? w : Math.Max(w, 320);
+        int width = detect ? w : Math.Max(w, 160);
         var data = new float[3 * width * h];
         for (int y = 0; y < h; y++)
         {
@@ -109,26 +111,34 @@ internal sealed class OcrEngine : IDisposable
         return rows.OrderBy(r => r.Top).ToList();
     }
 
-    public string Read(byte[] pixels, int width, int height)
+    public string Read(byte[] pixels, int width, int height) => Read(pixels, width, height, out _);
+
+    public string Read(byte[] pixels, int width, int height, out bool missing, CancellationToken token = default)
     {
+        missing = false;
+        token.ThrowIfCancellationRequested();
         // Upscale small UI fonts, cap large captures to bound temporary buffers.
-        double scale = Math.Min(2, 1216.0 / Math.Max(width, height));
+        double scale = Math.Min(1.25, 928.0 / Math.Max(width, height));
         int Align(int n) => 32 * Math.Max(1, (int)Math.Round(n * scale / 32));
         int w = Align(width), h = Align(height);
         var input = Prepare(pixels, width * 4, new Rectangle(0, 0, width, height), w, h, true);
         using var result = Run(detector, input);
         var boxes = Rows(result.First().AsTensor<float>().ToArray(), w, h);
         if (boxes.Count is 0 or > 80) throw new FormatException("请只框选一道完整题目，或改用 AI 识图");
-        var lines = new List<string>();
-        for (int i = 0; i < boxes.Count; i++)
+        var lines = new string[boxes.Count];
+        // The first line determines blank padding. ONNX Run is thread-safe;
+        // decode the remaining rows on a bounded number of workers, retaining
+        // the detector's exact reading order regardless of completion order.
+        void ReadRow(int i)
         {
+            token.ThrowIfCancellationRequested();
             var b = boxes[i];
             int lo = i == 0 ? 0 : (boxes[i - 1].Bottom + b.Top) / 2;
             int hi = i + 1 == boxes.Count ? h : (b.Bottom + boxes[i + 1].Top) / 2;
             // Expand the shrunken text mask but never borrow from the next row.
             int pad = Math.Max(2, (int)Math.Round(b.Height * .68));
             int x1 = Math.Max(0, b.Left - 2 * pad) * width / w;
-            int x2 = Math.Min(w, b.Right + (lines.Count > 0 && lines[0].Contains("填空") ? 11 : 2) * pad) * width / w;
+            int x2 = Math.Min(w, b.Right + (i > 0 && lines[0]?.Contains("填空") == true ? 11 : 2) * pad) * width / w;
             int y1 = Math.Max(lo, b.Top - pad) * height / h;
             int y2 = Math.Min(hi, b.Bottom + pad) * height / h;
             // Trim extended blank crops back to their last ink stroke.
@@ -144,9 +154,9 @@ internal sealed class OcrEngine : IDisposable
                 x2--;
             }
             var box = Rectangle.FromLTRB(x1, y1, x2, y2);
-            if (box.Height < 4 || box.Width < 3) throw new FormatException("文字太小，请放大网页");
+            if (box.Height < 4 || box.Width < 3) return;
             int size = Math.Max(12, (int)Math.Ceiling(48.0 * box.Width / box.Height));
-            if (size > 2400) throw new FormatException("单行文字过长，请放大网页或使用 AI 识图");
+            if (size > 2400) return;
             var best = Recognize(Prepare(pixels, width * 4, box, size, 48, false));
             // Low-confidence crops are sensitive to glyph size. Compare a
             // second aspect ratio without guessing words from a dictionary.
@@ -170,9 +180,22 @@ internal sealed class OcrEngine : IDisposable
                 }
             }
             if (best.score < .75 || best.text.Length == 0)
-                throw new FormatException("OCR 可信度较低，请放大网页或改用 AI 识图");
-            lines.Add(best.text);
+            {
+                // One tiny UI label should not invalidate a readable question.
+                // Only allow a read-only lookup when any line is unreliable.
+                return;
+            }
+            lines[i] = best.text;
         }
+        ReadRow(0);
+        if (boxes.Count > 1)
+            Parallel.For(1, boxes.Count, new ParallelOptions
+            {
+                MaxDegreeOfParallelism = Math.Min(3, Environment.ProcessorCount),
+                CancellationToken = token
+            }, ReadRow);
+        missing = lines.Any(string.IsNullOrEmpty);
+        if (lines.All(string.IsNullOrEmpty)) throw new FormatException("未识别到有效文字");
         return string.Join("\n", lines);
     }
 

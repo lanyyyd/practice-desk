@@ -80,9 +80,24 @@ internal static class AnswerFeed
         throw new HttpRequestException("服务器返回 " + (int)response.StatusCode);
     }
 
+    // Only the main request may supply an answer. Send at most one set of
+    // local clues to let the server prepare a review while vision is running.
+    static async Task SendHint(HttpClient http, string id, Func<CancellationToken, Task<Question?>> probe, CancellationToken token)
+    {
+        try
+        {
+            var question = await probe(token).ConfigureAwait(false);
+            if (question == null || token.IsCancellationRequested) return;
+            using var body = Json(new { vision_id = id, question });
+            using var response = await http.PostAsync("api/vision-hint", body, token).ConfigureAwait(false);
+        }
+        catch (Exception) { /* Optional. Vision continues even without local OCR or server support. */ }
+    }
+
     public static async IAsyncEnumerable<Result> Read(HttpClient http, int bank, Question? question,
         string? image, [EnumeratorCancellation] CancellationToken token,
-        string? model = null, string? effort = null, Action? uploaded = null)
+        string? model = null, string? effort = null, Action? uploaded = null, bool capture = false,
+        Func<CancellationToken, Task<Question?>>? localHint = null)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(http.Timeout);
@@ -93,14 +108,23 @@ internal static class AnswerFeed
             ["question"] = question,
             ["image"] = image,
             ["progressive"] = true,
+            ["capture"] = capture,
         };
         if (!string.IsNullOrWhiteSpace(model)) body["model"] = model;
         if (!string.IsNullOrWhiteSpace(effort)) body["effort"] = effort;
+        var id = image != null && localHint != null ? Guid.NewGuid().ToString("N") : null;
+        if (id != null) body["vision_id"] = id;
         using var request = new HttpRequestMessage(HttpMethod.Post, "api/resolve")
         {
             Content = new JsonRequestContent(body, uploaded)
         };
-        using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        using var probe = id == null ? null : CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var upload = http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (id != null) _ = SendHint(http, id, localHint!, probe!.Token);
+        HttpResponseMessage received;
+        try { received = await upload; }
+        finally { probe?.Cancel(); }
+        using var response = received;
         await CheckResponse(response, ct);
         if (response.Content.Headers.ContentType?.MediaType != "application/x-ndjson")
         {

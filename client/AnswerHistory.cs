@@ -103,6 +103,8 @@ internal sealed class HistoryEntry(HistoryTurn turn) : INotifyPropertyChanged
     public bool ShowQuestion => HasBank && (Turn.Submitted?.stem != Reply!.question.stem ||
         Reply.options_from_bank);
     public bool BankOrder => Reply?.options_from_bank == true;
+    public string OrderNote => Reply?.text_only == true
+        ? "页面选项不完整，请按答案文字核对" : "字母按题库原顺序，请核对选项文字";
     public string Header
     {
         get
@@ -116,10 +118,10 @@ internal sealed class HistoryEntry(HistoryTurn turn) : INotifyPropertyChanged
         }
     }
 
-    static string QuestionText(Question q) => string.Join("\n", new[] { q.stem }.Concat(
-        q.options.Select((text, i) => $"{(char)('A' + i)}. {text}")));
+    static string QuestionText(Question q, bool textOnly = false) => string.Join("\n", new[] { q.stem }.Concat(
+        q.options.Select((text, i) => textOnly || q.type == "partial" ? "· " + text : $"{(char)('A' + i)}. {text}")));
     public string SentText => Turn.Submitted is Question q ? QuestionText(q) : "正在识别截图…";
-    public string MatchedText => ShowQuestion ? QuestionText(Reply!.question) : "";
+    public string MatchedText => ShowQuestion ? QuestionText(Reply!.question, Reply.text_only) : "";
     public string MatchLabel => Reply?.match_score is double score
         ? $"命中 · 相似度 {Math.Round(score * 100)}%" : "命中";
     public string BankText => HasBank ? Reply!.Format(Reply.answers, 1) : "";
@@ -151,7 +153,11 @@ internal sealed class HistoryEntry(HistoryTurn turn) : INotifyPropertyChanged
     void Notify() => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(null));
     internal void Receive(Result reply)
     {
-        Turn = Turn with { Reply = reply, Submitted = Turn.Submitted ?? reply.submitted_question ?? reply.question };
+        Turn = Turn with
+        {
+            Reply = reply, Bank = reply.matched_bank ?? Turn.Bank,
+            Submitted = Turn.Submitted ?? reply.submitted_question ?? reply.question
+        };
         Notify();
     }
 

@@ -115,7 +115,7 @@ function overview() {
       ? Math.round((100 * (stats["题库"] || 0)) / total) + "%"
       : "—",
     识图请求: stats["识图"],
-    "AI 解题": (stats["解题"] || 0) + (stats["简答缩写"] || 0) + (stats["简答重答"] || 0),
+    "AI 解题": (stats["解题"] || 0) + (stats["候选核对"] || 0) + (stats["简答缩写"] || 0) + (stats["简答重答"] || 0),
     合并请求: stats["合并"],
     失败请求: stats["失败"],
   };
@@ -434,9 +434,11 @@ function config() {
 }
 
 function practice() {
+  const enabled = state.banks.filter((b) => b.enabled !== 0);
+  if (enabled.length > 1) enabled.unshift({ id: 0, name: "全题库 · 所有启用科目" });
   $("body").innerHTML =
     '<p><a href="/static/demo.html" target="_blank">打开模拟练习页 ↗</a></p><article><form id="try"><div class="row"><select id="bank">' +
-    opts(state.banks.filter((b) => b.enabled !== 0)) +
+    opts(enabled) +
     '</select><select id="kind"><option value="single">单选题</option><option value="stem">只查题干</option><option value="multi">多选题</option><option value="judge">判断题</option><option value="blank">填空题</option><option value="short">简答题</option></select></div><label>题干或片段<input id="stem" required value="中国的首都是哪里？"></label><label id="choices">选项，每行一个。仅查题干可留空<textarea id="options">上海\n广州\n北京\n深圳</textarea></label><button class="primary">查询答案</button></form><div id="answer" class="answer"></div></article>';
   $("kind").onchange = () => {
     $("choices").hidden = !["single", "multi"].includes($("kind").value);
@@ -462,16 +464,19 @@ function practice() {
     $("answer").textContent = "";
     let d = await api("resolve", {
       bank: +$("bank").value,
+      capture: ["stem", "single", "multi"].includes($("kind").value) && options.length < 4,
       question: { type: $("kind").value, stem: $("stem").value, options },
     });
     if (seq !== serial) return;
     const format = (values) =>
       values.map((v) => {
         const index = d.question.options.indexOf(v);
-        return (index < 0 ? "" : String.fromCharCode(65 + index) + " ") + v;
+        return (index < 0 || d.text_only ? "" : String.fromCharCode(65 + index) + " ") + v;
       }).join("、");
     const lines = [];
-    if (d.options_from_bank) lines.push(d.question.stem, "字母按题库顺序，请核对选项文字。");
+    if (d.matched_bank && $("bank").value === "0") lines.push("命中科目 · " + d.matched_bank.name);
+    if (d.options_from_bank) lines.push(d.question.stem, d.text_only
+      ? "页面选项不完整，请按答案文字核对。" : "字母按题库顺序，请核对选项文字。");
     if (d.answers_match === false) {
       lines.push("题库答案：" + format(d.answers), d.explanation,
         "AI答案：" + format(d.ai_answers), d.ai_explanation);

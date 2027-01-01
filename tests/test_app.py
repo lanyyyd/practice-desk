@@ -634,14 +634,15 @@ def test_legacy_prompt_upgrade_only_for_defaults(tmp_path, monkeypatch):
     monkeypatch.setattr(app, "HOME", tmp_path)
     monkeypatch.setenv("PRACTICE_ADMIN_PASSWORD", "correct-test-pw")
     monkeypatch.setattr(model, "check_url", lambda url: None)
-    for prompt in [app.V014_EXTRACT, "只按此自定义说明提取练习题目。"]:
+    defaults = [app.V014_EXTRACT, app.V030_EXTRACT]
+    for prompt in [*defaults, "只按此自定义说明提取练习题目。"]:
         with TestClient(app.api) as c:
             c.headers.update(auth(c, "admin", "correct-test-pw"))
             cfg = dict(app.DEFAULT, key="test", model="demo", extract=prompt)
             assert c.post("/api/config", json=cfg).status_code == 200
         with TestClient(app.api):
             assert app.config["extract"] == (
-                app.EXTRACT if prompt == app.V014_EXTRACT else prompt
+                app.EXTRACT if prompt in defaults else prompt
             )
 
 
@@ -1344,3 +1345,386 @@ def test_chat_stream_minimal_omits_effort(monkeypatch):
 
 async def _collect(gen):
     return [item async for item in gen]
+
+
+def test_global_lookup_is_scoped_and_invalidated(client):
+    assert client.post("/api/bank", json=dict(name="图形设计")).is_success
+    request = dict(
+        bank=0,
+        capture=True,
+        question=dict(
+            type="single",
+            stem="第 16 题 设置浮动控制面板的颜色深浅。 下一题",
+            options=["C. 常规"],
+        ),
+    )
+    assert client.post("/api/resolve", json=request).status_code == 422
+    index = app.load_index()
+    app.save(2, Question(**PANEL), dict(answers=["用户界面"]))
+    qid = app.one("select max(id) from questions")[0]
+    hit = client.post("/api/resolve", json=request).json()
+    assert hit["matched_bank"] == dict(id=2, name="图形设计")
+    assert hit["question"]["options"] == PANEL["options"] and hit["text_only"]
+    assert hit["answers"] == ["用户界面"]
+    assert client.post("/api/resolve", json={**request, "bank": 1}).status_code == 422
+    assert app.load_index() is not index and app.load_index() is app.question_index
+    for enabled in [False, True]:
+        assert client.post(
+            "/api/bank", json=dict(id=2, enabled=enabled, name="工具")
+        ).is_success
+        result = client.post("/api/resolve", json=request)
+        if enabled:
+            assert result.json()["matched_bank"] == dict(id=2, name="工具")
+        else:
+            assert result.status_code == 422
+            assert (
+                client.post("/api/resolve", json={**request, "bank": 2}).status_code
+                == 403
+            )
+    assert client.post(f"/api/remove/{qid}", json={}).is_success
+    assert client.post("/api/resolve", json=request).status_code == 422
+
+
+def test_global_misses_and_clipped_captures_do_not_teach_a_bank(client, monkeypatch):
+    monkeypatch.setitem(app.config, "key", "fake")
+    calls = []
+
+    async def solve(cfg, q):
+        calls.append(q)
+        return dict(answers=["常规"])
+
+    monkeypatch.setattr(model, "solve", solve)
+    missing = dict(PANEL, options=PANEL["options"][2:])
+    for bank, q in [(0, PANEL), (1, missing)]:
+        r = client.post("/api/resolve", json=dict(bank=bank, capture=True, question=q))
+        assert r.json()["source"] == "AI"
+    partial = dict(missing, complete=False)
+    for bank in (0, 1):
+        r = client.post(
+            "/api/resolve", json=dict(bank=bank, capture=True, question=partial)
+        )
+        assert r.status_code == 422
+    assert len(calls) == 2 and app.one("select count(*) from questions")[0] == 5
+    assert client.post(
+        "/api/resolve", json=dict(bank=1, capture=True, question=PANEL)
+    ).is_success
+    assert app.one("select count(*) from questions")[0] == 6
+
+
+def test_borderline_candidate_review_is_bounded_and_independent(client, monkeypatch):
+    import_panel(client)
+    monkeypatch.setitem(app.config, "key", "fake")
+    monkeypatch.setitem(app.config, "model", "demo")
+    calls = []
+    selections = iter([1, 0, -1, 99, True, "1"])
+
+    async def confirm(cfg, prompt, content):
+        calls.append(prompt)
+        data = json.loads(content)
+        assert "候选" in prompt
+        assert len(data["candidates"]) == 1
+        assert data["candidates"][0]["question"]["stem"] == PANEL["stem"]
+        assert "answers" not in content and "题库原解析" not in content
+        return dict(choice=next(selections), answers=["常规"], explanation="另一种判断")
+
+    monkeypatch.setattr(model, "invoke", confirm)
+    body = dict(bank=0, question=dict(stem="软件使用基础设置浮动控制面板的颜色深浅"))
+    result = client.post("/api/resolve", json=body).json()
+    assert result["answers"] == ["用户界面"] and result["ai_answers"] == ["常规"]
+    assert not result["answers_match"] and result["text_only"]
+    assert len(calls) == 1
+    for _ in range(5):
+        assert client.post("/api/resolve", json=body).status_code == 422
+    assert (
+        client.post(
+            "/api/resolve",
+            json=dict(
+                bank=0,
+                question=dict(stem="不能设置浮动控制面板的颜色深浅"),
+            ),
+        ).status_code
+        == 422
+    )
+    assert len(calls) == 6 and app.one("select count(*) from questions")[0] == 6
+
+
+def tiny_image():
+    buf = io.BytesIO()
+    Image.new("RGB", (30, 30), "white").save(buf, "PNG")
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def test_joint_image_answer_and_custom_prompt_fallback(client, monkeypatch):
+    import_panel(client)
+    app.config.update(key="fake", model="demo", vision=True)
+    calls = []
+    page = dict(PANEL, options=["常规", "性能", "单位与标尺", "用户界面"])
+
+    async def answer(cfg, prompt, content):
+        calls.append(prompt)
+        assert cfg["_client"] is app.provider
+        if isinstance(content, list):
+            assert "题库原解析" not in str(content)
+            return dict(**page, complete=True, answers=["D"], explanation="看图解答")
+        assert "answers" not in json.loads(content)
+        return dict(answers=["A"])
+
+    monkeypatch.setattr(model, "invoke", answer)
+    body = dict(bank=0, image=tiny_image(), capture=True, progressive=True)
+    first = client.post("/api/resolve", json=body)
+    assert first.headers["content-type"].startswith("application/json")
+    hit = first.json()
+    assert hit["question"]["options"] == page["options"] and not hit["text_only"]
+    assert hit["answers_match"] and hit["ai_answers"] == ["用户界面"]
+    assert len(calls) == 1 and "独立作答" in calls[0]
+    app.config.update(extract="自定义转录", solve="自定义解题")
+    reply = client.post("/api/resolve", json=body)
+    early, late = [json.loads(s) for s in reply.text.splitlines()]
+    assert early["review_pending"] and early["answers"] == ["用户界面"]
+    assert not late["answers_match"] and late["ai_answers"] == ["常规"]
+    assert calls[1:] == ["自定义转录", "自定义解题"]
+
+
+def test_clipped_image_rechecks_the_recovered_original(client, monkeypatch):
+    import_panel(client)
+    app.config.update(key="fake", model="demo", vision=True)
+    calls = []
+
+    async def answer(cfg, prompt, content):
+        calls.append(prompt)
+        if isinstance(content, list):
+            return dict(
+                type="single",
+                stem="设置浮动控制面板的颜色深浅。",
+                complete=False,
+                options=["B. 常规"],
+                answers=["常规"],
+            )
+        q = json.loads(content)
+        assert q["stem"] == PANEL["stem"] and q["options"] == PANEL["options"]
+        return dict(answers=["用户界面"])
+
+    monkeypatch.setattr(model, "invoke", answer)
+    hit = client.post("/api/resolve", json=dict(bank=0, image=tiny_image())).json()
+    assert hit["text_only"] and hit["submitted_question"]["options"] == ["常规"]
+    assert hit["answers_match"] and hit["ai_answers"] == ["用户界面"]
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("case", ["same", "different", "confirm", "changed"])
+def test_hint_overlaps_vision_but_cannot_override_it(client, monkeypatch, case):
+    import_panel(client)
+    app.config.update(key="fake", model="demo", vision=True)
+    other_login = auth(client, "admin", "correct-test-pw")
+    calls = []
+    uncertain = case in ("confirm", "changed")
+    clue = ("软件使用基础" if uncertain else "") + "设置浮动控制面板的颜色深浅"
+    visible = {
+        "same": "浮动控制面板",
+        "different": "中国的首都",
+        "confirm": clue,
+        "changed": "软件练习资料设置浮动控制面板的颜色深浅",
+    }[case]
+
+    async def run():
+        started, reviewed, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def provider(cfg, prompt, content):
+            if isinstance(content, list):
+                started.set()
+                await release.wait()
+                return dict(type="stem", stem=visible, complete=False)
+            q = json.loads(content)
+            if uncertain:
+                assert len(q["candidates"]) == 1
+                calls.append(q["visible"]["stem"])
+                reviewed.set()
+                return dict(
+                    choice=1,
+                    answers=["常规" if q["visible"]["stem"] != visible else "用户界面"],
+                )
+            calls.append(q["stem"])
+            assert cfg["effort"] == "minimal" and cfg["model"] == "demo"
+            reviewed.set()
+            return dict(answers=["用户界面" if q["stem"] == PANEL["stem"] else "北京"])
+
+        monkeypatch.setattr(model, "invoke", provider)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app.api),
+            base_url="http://test",
+            headers=client.headers,
+        ) as c:
+            body = dict(
+                bank=0, image=tiny_image(), vision_id="a" * 32, effort="minimal"
+            )
+            hint = dict(vision_id=body["vision_id"], question=dict(stem=clue))
+            task = asyncio.create_task(c.post("/api/resolve", json=body))
+            try:
+                await asyncio.wait_for(started.wait(), 3)
+                assert (
+                    await c.post("/api/vision-hint", json=hint, headers=other_login)
+                ).json() == {}
+                assert not calls
+                assert (await c.post("/api/vision-hint", json=hint)).json() == {}
+                await asyncio.wait_for(reviewed.wait(), 3)
+                assert not task.done()
+                assert (await c.post("/api/vision-hint", json=hint)).json() == {}
+            finally:
+                release.set()
+            hit = (await task).json()
+            assert (
+                hit["answers"]
+                == hit["ai_answers"]
+                == (["北京"] if case == "different" else ["用户界面"])
+            )
+            assert not app.active_visions and not app.jobs
+            assert (await c.post("/api/vision-hint", json=hint)).json() == {}
+
+    asyncio.run(run())
+    assert (
+        calls
+        == {
+            "same": [PANEL["stem"]],
+            "different": [PANEL["stem"], "中国的首都是哪里？"],
+            "confirm": [clue],
+            "changed": [clue, visible],
+        }[case]
+    )
+    assert app.one("select count(*) from questions")[0] == 6
+
+
+def test_conflicting_banks_keep_only_independent_complete_image_answer(
+    client, monkeypatch
+):
+    import_panel(client)
+    client.post("/api/bank", json=dict(name="另一科目"))
+    app.save(2, Question(**PANEL), dict(answers=["性能"]))
+    app.config.update(key="fake", model="demo", vision=True)
+
+    async def answer(cfg, prompt, content):
+        assert isinstance(content, list)
+        return dict(**PANEL, complete=True, answers=["常规"])
+
+    monkeypatch.setattr(model, "invoke", answer)
+    hit = client.post("/api/resolve", json=dict(bank=0, image=tiny_image())).json()
+    assert hit["source"] == "AI" and hit["answers"] == ["常规"]
+    assert "matched_bank" not in hit and "ai_answers" not in hit
+    partial = client.post(
+        "/api/resolve", json=dict(bank=0, question=dict(stem="浮动控制面板"))
+    )
+    assert partial.status_code == 422
+    assert app.one("select count(*) from questions")[0] == 7
+
+
+def test_vision_hint_cannot_start_work_alone_or_after_failure(client, monkeypatch):
+    app.config.update(key="fake", model="demo", vision=True)
+    ref = "a" * 32
+
+    async def broken(cfg, image):
+        assert len(app.active_visions) == 1
+        raise app.HTTPException(422, "截图内未包含题目")
+
+    monkeypatch.setattr(model, "read_image", broken)
+    hint = dict(vision_id=ref, question=dict(stem="中国的首都"))
+    assert client.post("/api/vision-hint", json=hint).json() == {}
+    assert not app.jobs and not app.active_visions
+    response = client.post(
+        "/api/resolve", json=dict(bank=0, image="fixture", vision_id=ref)
+    )
+    assert response.status_code == 422
+    assert client.post("/api/vision-hint", json=hint).json() == {}
+    assert not app.active_visions and not app.jobs
+    assert not app.one("select 1 from events where action='解题'")
+
+
+def test_deactivation_during_review_blocks_a_stale_result(client, monkeypatch):
+    qid = import_panel(client)
+    app.config.update(key="fake", model="demo")
+
+    async def removed(cfg, q):
+        await app.remove(qid, {"name": "admin"})
+        return dict(answers=["用户界面"])
+
+    monkeypatch.setattr(model, "solve", removed)
+    response = client.post(
+        "/api/resolve", json=dict(bank=0, progressive=True, question=PANEL)
+    )
+    first, last = map(json.loads, response.text.splitlines())
+    assert first["review_pending"]
+    assert "detail" in last and "answers" not in last
+    assert not app.lookup(0, Question(**PANEL))
+
+
+def test_visible_clues_for_incomplete_fill_in_can_recover_choice(client, monkeypatch):
+    import_panel(client)
+    app.config.update(key="fake", model="demo", vision=True)
+
+    async def answer(cfg, prompt, content):
+        if isinstance(content, list):
+            return dict(
+                type="blank", stem=PANEL["stem"], options=[], blanks=1, complete=False
+            )
+        assert json.loads(content)["type"] == "single"
+        return dict(answers=["用户界面"])
+
+    monkeypatch.setattr(model, "invoke", answer)
+    hit = client.post("/api/resolve", json=dict(bank=0, image=tiny_image())).json()
+    assert hit["text_only"] and hit["answers"] == hit["ai_answers"] == ["用户界面"]
+    assert hit["question"]["type"] == "single"
+
+
+def test_prefetch_checks_stem_even_when_all_options_are_present(client, monkeypatch):
+    import_panel(client)
+    app.config.update(key="fake", model="demo", vision=True)
+    started = []
+
+    async def answer(cfg, q):
+        started.append(q)
+        return dict(answers=["用户界面"])
+
+    monkeypatch.setattr(model, "solve", answer)
+    token = client.headers["Authorization"].split()[1]
+    ref = "c" * 32
+    pending = app.VisionRequest(0, dict(app.config, effort="minimal"))
+    app.active_visions[(token, ref)] = pending
+
+    def submit(q):
+        return client.post("/api/vision-hint", json=dict(vision_id=ref, question=q))
+
+    try:
+        assert submit(PANEL).is_success
+        assert pending.task is None and not started
+        assert submit(dict(PANEL, stem="设置浮动控制面板的颜色深浅。")).is_success
+        assert pending.task and started == [Question(**PANEL)]
+        assert submit(dict(PANEL, stem="设置浮动控制面板的颜色深浅。")).is_success
+        assert len(started) == 1
+    finally:
+        app.active_visions.pop((token, ref))
+
+
+def test_one_slot_never_queues_a_speculative_request(client):
+    import_panel(client)
+    ref = "d" * 32
+    token = client.headers["Authorization"].split()[1]
+    pending = app.VisionRequest(
+        0, dict(app.config, model="mock", key="fake", effort="low")
+    )
+    app.active_visions[(token, ref)] = pending
+    slots = app.gate
+    try:
+        # The only slot is already serving the image.
+        app.gate = asyncio.Semaphore(0)
+        assert (
+            client.post(
+                "/api/vision-hint",
+                json=dict(
+                    vision_id=ref,
+                    question=dict(stem="浮动控制面板"),
+                ),
+            ).json()
+            == {}
+        )
+        assert pending.task is None and not app.jobs
+    finally:
+        app.gate = slots
+        app.active_visions.pop((token, ref))
