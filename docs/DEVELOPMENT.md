@@ -16,7 +16,8 @@
 - 上游调用 OpenAI 兼容 `/chat/completions`，附加 `max_tokens=384000`，使用所选思考强度；v0.2.7 起请求 `stream: true`，解析上游 SSE 中的 `delta.reasoning_content`（兼容 `reasoning`）和 `delta.content`，并支持供应商忽略 `stream` 直接返回 JSON 的情况。等待上限 900 秒；上游非 2xx 返回 502。`/api/chat` 的请求体上限放宽到 48 MB（其他 POST 仍为 6 MB）。
 - v0.2.7 的 `POST /api/chat` 增加可选 `stream`（默认 false）。`stream=true` 时返回 `application/x-ndjson`：首行 `{"type":"meta",...}`（模型、思考强度、上下文裁剪信息），接着是若干 `{"type":"reasoning","delta":"..."}` 与 `{"type":"content","delta":"..."}`，最后 `{"type":"done","content":"完整正文","reasoning":"完整思考","usage":...,"finish_reason":...}`；连接后出错则输出 `{"type":"error","detail":"..."}`。`stream=false` 时保持 v0.2.6 的单个 JSON 响应，兼容旧客户端。
 - 客户端 `AnswerFeed.Chat` 发送 `stream: true` 并按响应类型兼容 NDJSON 与旧 JSON；`reasoning/content` 增量通过 `ChatStreamHandlers` 回调实时更新 `ChatEntry`，`ChatTurn.Reasoning` 将思考内容随聊天记录加密保存。`HistoryWindow` 的助手气泡显示「原始思考」区域。
-- 客户端 `HistoryWindow` 底部输入框支持回车发送与 Ctrl+V 直接发送（文字、截图、常见文本文件）；图片经 `EncodeImage` 缩放到最长边 1280 并以 JPEG 质量 85 上传。聊天记录存于 `HistoryStore` 的 `<hash>.chat.bin`（DPAPI 加密，与答题历史的 scope 一致），`AnswerHistory` 维护聊天与答题记录合并的 `Timeline`，并在本地按相同 100 万 token 预算与 20 MB 体积上限裁剪。会话扩展开关与当前模型/思考强度复用主窗口选择。
+- 客户端 `MainWindow.Fail` 不再恢复或激活主窗口，也不再停止计时器或手动监听，只把错误写入状态栏并通过 `ShowErrorStatus` 显示在悬浮窗（v0.2.8）；自动模式依靠画面变化重新请求，手动模式保留旧答案。框选失败与快捷键占用同样使用悬浮窗提示。Windows 自检会最小化主窗口后调用 `Fail`，断言窗口保持最小化且悬浮窗状态层显示错误文本。
+- 客户端 `HistoryWindow` 底部输入框支持回车发送与 Ctrl+V：仅当剪贴板含文件列表或图片时拦截 Ctrl+V 并直接上传发送（截图/图片、常见文本文件）；纯文字不拦截，由 TextBox 普通粘贴到输入框后手动回车发送（v0.2.8）。图片经 `EncodeImage` 缩放到最长边 1280 并以 JPEG 质量 85 上传。聊天记录存于 `HistoryStore` 的 `<hash>.chat.bin`（DPAPI 加密，与答题历史的 scope 一致），`AnswerHistory` 维护聊天与答题记录合并的 `Timeline`，并在本地按相同 100 万 token 预算与 20 MB 体积上限裁剪。会话扩展开关与当前模型/思考强度复用主窗口选择。
 
 ## 查询入参和答案比较
 

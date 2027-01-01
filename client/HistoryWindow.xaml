@@ -248,7 +248,7 @@
               TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" AcceptsReturn="True" PreviewKeyDown="ChatKeyDown"/>
     </DockPanel>
     <TextBlock Style="{StaticResource Note}" Margin="0,3,0,0"
-               Text="回车发送 · 点击输入框按 Ctrl+V 直接粘贴并发送文字、截图或文件"/>
+               Text="回车发送 · Ctrl+V 粘贴图片/文件直接发送，粘贴文字到输入框后按回车发送"/>
    </StackPanel>
   </Border>
   <Grid>

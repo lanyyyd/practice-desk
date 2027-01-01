@@ -125,13 +125,30 @@ public partial class HistoryWindow : Window
     {
         if (e.Key == Key.V && Keyboard.Modifiers == ModifierKeys.Control)
         {
-            e.Handled = true;
-            _ = PasteAndSendAsync();
+            // Images and files upload immediately; plain text stays in the box
+            // for editing and a manual Enter/Send.
+            if (ClipboardHasAttachment())
+            {
+                e.Handled = true;
+                _ = PasteAndSendAsync();
+            }
         }
         else if (e.Key == Key.Enter && (Keyboard.Modifiers & ModifierKeys.Shift) == 0)
         {
             e.Handled = true;
             _ = SendTypedAsync();
+        }
+    }
+
+    internal static bool ClipboardHasAttachment()
+    {
+        try
+        {
+            return Clipboard.ContainsFileDropList() || Clipboard.ContainsImage();
+        }
+        catch (Exception)
+        {
+            return false;
         }
     }
 
@@ -155,7 +172,8 @@ public partial class HistoryWindow : Window
         await SendAsync(text, Array.Empty<string>());
     }
 
-    // A Ctrl+V inside the input sends immediately without a confirmation step.
+    // Ctrl+V with an image or file uploads and sends without confirmation.
+    // Plain text is left to the text box's normal paste for manual sending.
     internal async Task PasteAndSendAsync()
     {
         if (chatting) { ChatStatus.Text = "请等待上一条回复。"; return; }
@@ -197,12 +215,10 @@ public partial class HistoryWindow : Window
                     }
                 }
             }
-            if (textParts.Count == 0 && images.Count == 0)
+            if (textParts.Count == 0 && images.Count == 0 && Clipboard.ContainsImage() &&
+                Clipboard.GetImage() is { } bitmap)
             {
-                if (Clipboard.ContainsImage() && Clipboard.GetImage() is { } bitmap)
-                    images.Add(EncodeImage(bitmap));
-                else if (Clipboard.ContainsText())
-                    text = Clipboard.GetText();
+                images.Add(EncodeImage(bitmap));
             }
             else if (textParts.Count > 0)
             {
@@ -221,7 +237,7 @@ public partial class HistoryWindow : Window
         }
         if (text.Trim().Length == 0 && images.Count == 0)
         {
-            ChatStatus.Text = problem.Length > 0 ? problem : "剪贴板里没有可发送的文字、截图或文件。";
+            ChatStatus.Text = problem.Length > 0 ? problem : "请使用 Ctrl+V 粘贴文字到输入框，或复制图片/文件后直接发送。";
             return;
         }
         await SendAsync(text.Trim(), images.ToArray());

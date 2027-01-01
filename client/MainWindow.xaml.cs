@@ -618,10 +618,10 @@ public partial class MainWindow : Window
     }
     void Fail(string message)
     {
-        Stop();
-        WindowState = WindowState.Normal;
+        // Background errors must never restore or activate the main window.
+        // Keep the current monitoring state and show the error in the overlay.
         Status.Text = message;
-        Activate();
+        ShowErrorStatus(revision.Current, message);
     }
     bool BoundWindowActive() => target != IntPtr.Zero && ScreenApi.GetForegroundWindow() == target &&
         ScreenApi.Title(target) == title && ScreenApi.Position(target) == bounds;
@@ -1062,8 +1062,9 @@ public partial class MainWindow : Window
             }
             if (preserve)
             {
-                Status.Text = ex is OperationCanceledException ? "连接超时" : ex.Message;
-                ShowErrorStatus(seq, "查询失败，请重试");
+                string notice = ex is OperationCanceledException ? "连接超时" : ex.Message;
+                Status.Text = notice;
+                ShowErrorStatus(seq, notice);
                 return;
             }
             Fail(ex is OperationCanceledException ? "连接超时" : ex.Message);

@@ -87,7 +87,10 @@ public partial class MainWindow
                 handler.LastChatMessages != 1 || handler.LastChatImages != 0)
                 throw new InvalidOperationException("Typed chat message failed");
             Clipboard.SetText("剪贴板提问");
-            var pasted = window.PasteAndSendAsync();
+            if (HistoryWindow.ClipboardHasAttachment())
+                throw new InvalidOperationException("Plain text clipboard was treated as an attachment");
+            window.ChatInput.Text = "剪贴板提问";
+            var pasted = window.SendTypedAsync();
             WaitFor(() => pasted.IsCompleted);
             pasted.GetAwaiter().GetResult();
             if (history.Chats.Count != 4 || history.Chats[2].Text != "剪贴板提问" ||
@@ -95,6 +98,8 @@ public partial class MainWindow
                 throw new InvalidOperationException("Pasted text did not send with context");
             var image = BitmapSource.Create(4, 4, 96, 96, PixelFormats.Bgr32, null, new byte[64], 16);
             Clipboard.SetImage(image);
+            if (!HistoryWindow.ClipboardHasAttachment())
+                throw new InvalidOperationException("Image clipboard was not detected as an attachment");
             var pastedImage = window.PasteAndSendAsync();
             WaitFor(() => pastedImage.IsCompleted);
             pastedImage.GetAwaiter().GetResult();
@@ -114,6 +119,17 @@ public partial class MainWindow
             restored.History.Clear();
             restored.Flush();
             if (folder.GetFiles().Length != 0) throw new InvalidOperationException("History did not clear");
+            // A runtime failure must stay on the overlay, never restore or
+            // activate the main window, and must not stop monitoring.
+            WindowState = WindowState.Minimized;
+            Flush();
+            Fail("未匹配到题库，请补充题干或完整选项");
+            Flush();
+            if (WindowState != WindowState.Minimized || stateLabel.Visibility != Visibility.Visible ||
+                stateLabel.Text != "未匹配到题库，请补充题干或完整选项")
+                throw new InvalidOperationException("Fail restored the main window or missed the overlay");
+            Stop();
+            Flush();
         }
         finally
         {
