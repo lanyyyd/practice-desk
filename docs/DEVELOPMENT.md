@@ -6,7 +6,7 @@
 - server/model.py 支持 OpenAI 兼容 Chat Completions 和图片 data URL。识图与解题分开调用，识图仅转录题面。图片在内存重新编码，无持久截图。自有服务不会控制外部供应商的保存策略。
 - server/static 为原生 HTML、CSS、JavaScript，无打包依赖。管理接口仅对 admin 开放。脚本通过 Bearer 令牌访问，不将令牌写入本地存储。
 - client 为 .NET 10 WPF，使用 WinForms 框选、Windows UI Automation 和 ONNX Runtime。题区内容变化会立即使之前的结果失效，两帧相同再读取，回显前再次检查画面、窗口和版本。首次登录后使用服务端返回的题库 ID。悬浮窗由独立文字层和状态层组成，状态层颜色跟随答案文字颜色，状态依次为“正在截图”“正在上传”“思考中..”；上传完成由自定义 HttpContent 写流回调触发。自动模式优先本地 OCR，失败后再用 UI Automation 文本；OCR 命中题库时先展示题库答案并等待 NDJSON 第二行 AI 复核结果。AI 识图返回 422「截图内未包含题目」时只显示状态提示并保持监测，不触发 Fail。暂停按钮在暂停后切换为“继续”，再次点击按原触发方式恢复。手动模式通过 RegisterHotKey 注册全局快捷键，只按需截取预设区域，不运行画面监测计时器，旧答案保留到新结果替换。
-- POST /api/login 接收 name、password。GET /api/banks 列出可用科目。GET /api/models 返回管理员预设、允许客户端切换的模型列表与默认模型，并返回所有模型开放思考强度 `efforts`（`low`、`high`、`max`）与 `default_effort`（`low`）。POST /api/resolve 接收 bank 与 question 或 image，后两者二选一；可选 model 字段须属于预设模型列表，否则返回 422；可选 effort 字段须为 low、high、max 之一（大小写不敏感），省略或留空按 low 处理，其他值返回 422。question 字段为 type、stem、options、blanks、complete。image 为 PNG 或 JPEG 的 Base64 字符串。HTTP 请求直接等待共享任务，无需单独轮询；相同题目按所选模型与思考强度分别合并，不同模型或不同强度不会互相复用答案。
+- POST /api/login 接收 name、password。GET /api/banks 列出可用科目。GET /api/models 返回管理员预设、允许客户端切换的模型列表与默认模型，并返回所有模型开放思考强度 `efforts`（v0.2.9 起为 `minimal`、`low`、`high`、`max`）与 `default_effort`（`low`）。POST /api/resolve 接收 bank 与 question 或 image，后两者二选一；可选 model 字段须属于预设模型列表，否则返回 422；可选 effort 字段须为 minimal、low、high、max 之一（大小写不敏感），省略或留空按 low 处理，其他值返回 422。question 字段为 type、stem、options、blanks、complete。image 为 PNG 或 JPEG 的 Base64 字符串。HTTP 请求直接等待共享任务，无需单独轮询；相同题目按所选模型与思考强度分别合并，不同模型或不同强度不会互相复用答案。
 - 账号注册、停用和密码修改使用 /api/users。题库编辑、检索和下架分别为 /api/bank、/api/questions 和 /api/remove/{id}。/api/config 保存配置，models 字段为客户端可选模型列表。/api/admin/models 使用表单中的 Base URL 和 API Key 请求提供商 /models，返回可选模型供后台勾选，不落库。/api/test/text 和 /api/test/vision 测试真实提供商。
 
 ## 聊天接口（v0.2.6）
@@ -15,7 +15,7 @@
 - 服务端用 `model.trim_chat` 从新到旧按 `estimate_tokens`（非 ASCII 字符按 1 token，ASCII 每 4 字符 1 token，每张图片按 1500 token）累计，保留不超过 `CHAT_CONTEXT = 1000000` token 的连续尾部消息，其余丢弃并在响应 `truncated` 返回条数。保留消息中的图片会验证格式与像素上限（600 万像素）；开启 vision 前不允许图片。响应包含 `content`、`model`、`effort`、`truncated`、`context_tokens`、`context_limit`、`max_output`、`usage`。
 - 上游调用 OpenAI 兼容 `/chat/completions`，附加 `max_tokens=384000`，使用所选思考强度；v0.2.7 起请求 `stream: true`，解析上游 SSE 中的 `delta.reasoning_content`（兼容 `reasoning`）和 `delta.content`，并支持供应商忽略 `stream` 直接返回 JSON 的情况。等待上限 900 秒；上游非 2xx 返回 502。`/api/chat` 的请求体上限放宽到 48 MB（其他 POST 仍为 6 MB）。
 - v0.2.7 的 `POST /api/chat` 增加可选 `stream`（默认 false）。`stream=true` 时返回 `application/x-ndjson`：首行 `{"type":"meta",...}`（模型、思考强度、上下文裁剪信息），接着是若干 `{"type":"reasoning","delta":"..."}` 与 `{"type":"content","delta":"..."}`，最后 `{"type":"done","content":"完整正文","reasoning":"完整思考","usage":...,"finish_reason":...}`；连接后出错则输出 `{"type":"error","detail":"..."}`。`stream=false` 时保持 v0.2.6 的单个 JSON 响应，兼容旧客户端。
-- 客户端 `AnswerFeed.Chat` 发送 `stream: true` 并按响应类型兼容 NDJSON 与旧 JSON；`reasoning/content` 增量通过 `ChatStreamHandlers` 回调实时更新 `ChatEntry`，`ChatTurn.Reasoning` 将思考内容随聊天记录加密保存。`HistoryWindow` 的助手气泡显示「原始思考」区域。
+- 客户端 `AnswerFeed.Chat` 发送 `stream: true` 并按响应类型兼容 NDJSON 与旧 JSON；`reasoning/content` 增量通过 `ChatStreamHandlers` 回调实时更新 `ChatEntry`，`ChatTurn.Reasoning` 将思考内容随聊天记录加密保存。`HistoryWindow` 的助手气泡显示「原始思考」区域，v0.2.9 起为默认折叠的 `Expander`（OpenAI / DeepSeek 样式）：生成中标题为「思考中…」，完成为「原始思考」，展开后内容仍随流式刷新。窗口的取消令牌在清空或关闭时只 `Cancel` 不 `Dispose`（释放后访问 `CancellationToken` 成员会抛 `ObjectDisposedException` 导致闪退），`HistoryWindow.IsCanceled` 对令牌访问做了保护；Windows 自检在清空记录后最小化主窗口调用 `Fail`，断言窗口保持最小化、悬浮窗显示错误且监测未被停止。
 - 客户端 `MainWindow.Fail` 不再恢复或激活主窗口，也不再停止计时器或手动监听，只把错误写入状态栏并通过 `ShowErrorStatus` 显示在悬浮窗（v0.2.8）；自动模式依靠画面变化重新请求，手动模式保留旧答案。框选失败与快捷键占用同样使用悬浮窗提示。Windows 自检会最小化主窗口后调用 `Fail`，断言窗口保持最小化且悬浮窗状态层显示错误文本。
 - 客户端 `HistoryWindow` 底部输入框支持回车发送与 Ctrl+V：仅当剪贴板含文件列表或图片时拦截 Ctrl+V 并直接上传发送（截图/图片、常见文本文件）；纯文字不拦截，由 TextBox 普通粘贴到输入框后手动回车发送（v0.2.8）。图片经 `EncodeImage` 缩放到最长边 1280 并以 JPEG 质量 85 上传。聊天记录存于 `HistoryStore` 的 `<hash>.chat.bin`（DPAPI 加密，与答题历史的 scope 一致），`AnswerHistory` 维护聊天与答题记录合并的 `Timeline`，并在本地按相同 100 万 token 预算与 20 MB 体积上限裁剪。会话扩展开关与当前模型/思考强度复用主窗口选择。
 
@@ -27,7 +27,7 @@
 
 v0.2.6 起桌面端在答题历史窗口提供 `/api/chat` 对话，并通过主窗口单独的 20 分钟超时客户端发送，避免长回复受 195 秒解题超时影响。客户端聊天请求包含当前模型、思考强度与完整消息上下文（含图片 data URL）。
 
-桌面端请求包含 `progressive: true`。命中并启用复核时，服务端以 `application/x-ndjson` 发送两行 JSON，首行有 `review_pending: true`，第二行包含最终结果。复核失败时保留题库答案，权限失效时返回 detail。其余情况和旧客户端继续使用单个 JSON 响应。桌面端同时兼容两种响应。v0.2.0 起桌面端可附加可选 `model` 字段，服务端按该模型创建或复用该模型对应的解题任务。v0.2.1 起可再附加可选 `effort` 字段（low、high、max，默认 low），服务端将该值作为 `reasoning_effort` 传给 OpenAI 兼容接口，并按“模型 + 思考强度”隔离解题任务；桌面端登录后读取 `efforts` 与 `default_effort`，在本机保存上次选择。
+桌面端请求包含 `progressive: true`。命中并启用复核时，服务端以 `application/x-ndjson` 发送两行 JSON，首行有 `review_pending: true`，第二行包含最终结果。复核失败时保留题库答案，权限失效时返回 detail。其余情况和旧客户端继续使用单个 JSON 响应。桌面端同时兼容两种响应。v0.2.0 起桌面端可附加可选 `model` 字段，服务端按该模型创建或复用该模型对应的解题任务。v0.2.1 起可再附加可选 `effort` 字段（minimal、low、high、max，默认 low；v0.2.9 起支持 minimal），服务端将该值作为 `reasoning_effort` 传给 OpenAI 兼容接口，并按“模型 + 思考强度”隔离解题任务；桌面端登录后读取 `efforts` 与 `default_effort`，在本机保存上次选择。
 
 ## 答题历史与简答题（v0.2.4）
 

@@ -40,7 +40,7 @@ internal sealed class ChatEntry : INotifyPropertyChanged
     public string Notice { get; private set; } = "";
     public string State => Notice.Length > 0 ? Notice
         : IsStreaming && !ShowText && !HasReasoning ? "AI 正在思考…" : "";
-    public string ReasoningHeader => IsStreaming && !ShowText ? "原始思考 · 生成中" : "原始思考";
+    public string ReasoningHeader => IsStreaming ? "思考中…" : "原始思考";
     public event PropertyChangedEventHandler? PropertyChanged;
 
     public ChatEntry(DateTimeOffset time, bool isUser, string text, string[] images,

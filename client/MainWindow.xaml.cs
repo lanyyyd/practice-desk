@@ -415,7 +415,7 @@ public partial class MainWindow : Window
 
     // ---------- reasoning effort ----------
 
-    static readonly string[] DefaultEfforts = ["low", "high", "max"];
+    static readonly string[] DefaultEfforts = ["minimal", "low", "high", "max"];
     const string DefaultEffort = "low";
     static string EffortFile => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PracticeDesk", "effort.txt");

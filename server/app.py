@@ -438,7 +438,7 @@ def request_config(d: ModelRequest):
         raise HTTPException(422, "所选模型不可用，请刷新模型列表")
     effort = (d.effort or "").strip().lower() or model.DEFAULT_EFFORT
     if effort not in model.EFFORTS:
-        raise HTTPException(422, "思考强度不可用，仅支持 low、high、max")
+        raise HTTPException(422, "思考强度不可用，仅支持 minimal、low、high、max")
     return config | {"model": chosen or config["model"], "effort": effort}
 
 
@@ -506,7 +506,7 @@ async def chat(d: ChatRequest, u=Depends(user)):
         raise HTTPException(422, "所选模型不可用，请刷新模型列表")
     effort = (d.effort or "").strip().lower() or model.DEFAULT_EFFORT
     if effort not in model.EFFORTS:
-        raise HTTPException(422, "思考强度不可用，仅支持 low、high、max")
+        raise HTTPException(422, "思考强度不可用，仅支持 minimal、low、high、max")
     cfg = config | {"model": chosen or config["model"], "effort": effort}
     if not cfg["key"] or not cfg["model"]:
         raise HTTPException(503, "请管理员先配置 AI 模型")

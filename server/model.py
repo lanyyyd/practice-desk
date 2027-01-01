@@ -5,7 +5,7 @@ from PIL import Image
 from fastapi import HTTPException
 from .questions import Question, StemQuery, EXTRACT, SOLVE, typography, validate
 
-EFFORTS = ("low", "high", "max")
+EFFORTS = ("minimal", "low", "high", "max")
 DEFAULT_EFFORT = "low"
 CHAT_CONTEXT = 1_000_000
 CHAT_OUTPUT = 384_000

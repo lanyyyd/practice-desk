@@ -281,9 +281,9 @@ def test_provider_reasoning_effort_defaults_and_values(monkeypatch):
     q = Question(type="single", stem="首都", options=["北京", "南京"])
     base = dict(app.DEFAULT, base="https://example.com/v1", key="test", model="demo")
     asyncio.run(model.solve(base, q))
-    for effort in ("low", "high", "max"):
+    for effort in ("minimal", "low", "high", "max"):
         asyncio.run(model.solve(dict(base, effort=effort), q))
-    assert seen == ["low", "low", "high", "max"]
+    assert seen == ["low", "minimal", "low", "high", "max"]
     with pytest.raises(Exception):
         asyncio.run(model.solve(dict(base, effort="medium"), q))
 
@@ -800,7 +800,7 @@ def test_fetch_and_list_selectable_models(client, monkeypatch):
         "models": ["model-a", "model-b"],
         "default": "model-a",
         "configured": True,
-        "efforts": ["low", "high", "max"],
+        "efforts": ["minimal", "low", "high", "max"],
         "default_effort": "low",
     }
     client.post(
@@ -915,7 +915,7 @@ def test_models_list_opens_efforts_for_every_model(client, monkeypatch):
     monkeypatch.setitem(app.config, "models", ["model-a", "model-b"])
     r = client.get("/api/models").json()
     assert r["models"] == ["model-a", "model-b"]
-    assert r["efforts"] == ["low", "high", "max"] and r["default_effort"] == "low"
+    assert r["efforts"] == ["minimal", "low", "high", "max"] and r["default_effort"] == "low"
 
 
 def test_short_history_actions_are_independent_of_bank(client, monkeypatch):

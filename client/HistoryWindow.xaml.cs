@@ -26,7 +26,7 @@ public partial class HistoryWindow : Window
     readonly AnswerHistory history;
     readonly Func<HistoryEntry, bool, CancellationToken, Task<string>> revise;
     readonly Func<IReadOnlyList<ChatMessage>, ChatStreamHandlers, CancellationToken, Task<ChatReply>> sendChat;
-    readonly CancellationTokenSource actions = new();
+    CancellationTokenSource actions = new();
     CancellationTokenSource chatCancel = new();
     CancellationToken chatToken;
     bool chatting, closed;
@@ -52,10 +52,10 @@ public partial class HistoryWindow : Window
         {
             closed = true;
             history.Timeline.CollectionChanged -= ItemsChanged;
+            // Cancel only. A disposed source makes CancellationToken members
+            // throw ObjectDisposedException and crashes the app on exit.
             actions.Cancel();
-            actions.Dispose();
             chatCancel.Cancel();
-            chatCancel.Dispose();
         };
     }
 
@@ -108,9 +108,8 @@ public partial class HistoryWindow : Window
             "清空答题历史", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel)
             != MessageBoxResult.OK) return;
         actions.Cancel();
-        actions.Dispose();
+        actions = new();
         chatCancel.Cancel();
-        chatCancel.Dispose();
         chatCancel = new();
         chatToken = default;
         chatting = false;
@@ -286,8 +285,8 @@ public partial class HistoryWindow : Window
         {
             if (!closed)
             {
-                string notice = token.IsCancellationRequested ? "" : "AI 回复超时，请重试。";
-                if (token.IsCancellationRequested && !assistant.ShowText && !assistant.HasReasoning)
+                string notice = IsCanceled(token) ? "" : "AI 回复超时，请重试。";
+                if (IsCanceled(token) && !assistant.ShowText && !assistant.HasReasoning)
                     history.RemoveChat(assistant);
                 else
                     history.FailChat(assistant, notice);
@@ -313,6 +312,14 @@ public partial class HistoryWindow : Window
         }
     }
 
+    // CancellationToken members throw ObjectDisposedException once the
+    // owning source is disposed; treat a disposed token as canceled.
+    static bool IsCanceled(CancellationToken token)
+    {
+        try { return token.IsCancellationRequested; }
+        catch (ObjectDisposedException) { return true; }
+    }
+
     async void Shorten(object sender, RoutedEventArgs e) => await RunAction(sender, true);
     async void RefreshAnswer(object sender, RoutedEventArgs e) => await RunAction(sender, false);
 
@@ -329,7 +336,7 @@ public partial class HistoryWindow : Window
         }
         catch (OperationCanceledException)
         {
-            if (!token.IsCancellationRequested) notice = "AI 请求超时，请重试。";
+            if (!IsCanceled(token)) notice = "AI 请求超时，请重试。";
         }
         catch (Exception ex) { notice = "未更新答案：" + ex.Message; }
         finally { entry.ActionState(false, notice); }
