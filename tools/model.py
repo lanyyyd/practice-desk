@@ -1,4 +1,4 @@
-"""Download the two unmodified ONNX models pinned by RapidOCR 3.4.5."""
+"""Download the two unmodified ONNX models pinned by RapidOCR 3.10.0."""
 
 from hashlib import sha256
 from pathlib import Path
@@ -6,18 +6,18 @@ from urllib.request import urlopen
 
 root = Path(__file__).resolve().parents[1] / "client"
 models = {
-    "det/ch_PP-OCRv5_mobile_det.onnx": (
+    "det/PP-OCRv6_det_small.onnx": (
         "det.onnx",
-        "4d97c44a20d30a81aad087d6a396b08f786c4635742afc391f6621f5c6ae78ae",
+        "090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f",
     ),
-    "rec/ch_PP-OCRv5_rec_mobile_infer.onnx": (
+    "rec/PP-OCRv6_rec_small.onnx": (
         "ocr.onnx",
-        "5825fc7ebf84ae7a412be049820b4d86d77620f204a041697b0494669b1742c5",
+        "6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884",
     ),
 }
 sources = [
-    "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.4.0/",
-    "https://huggingface.co/pitapo/rapidocr/resolve/main/",
+    "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/",
+    "https://modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/",
 ]
 for path, (name, expected) in models.items():
     target = root / name
@@ -25,8 +25,8 @@ for path, (name, expected) in models.items():
         continue
     for base in sources:
         try:
-            with urlopen(base + "onnx/PP-OCRv5/" + path, timeout=60) as response:
-                data = response.read(24 * 1024 * 1024)
+            with urlopen(base + "onnx/PP-OCRv6/" + path, timeout=60) as response:
+                data = response.read()
             if sha256(data).hexdigest() != expected:
                 raise ValueError("Unexpected SHA256")
         except (OSError, ValueError) as error:
