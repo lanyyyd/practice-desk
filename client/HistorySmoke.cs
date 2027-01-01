@@ -83,6 +83,7 @@ public partial class MainWindow
             typed.GetAwaiter().GetResult();
             if (history.Chats.Count != 2 || !history.Chats[0].IsUser || history.Chats[0].Text != "第一问" ||
                 history.Chats[1].IsUser || history.Chats[1].Text != "回复：第一问" ||
+                history.Chats[1].Reasoning != "原始思考：第一问" ||
                 handler.LastChatMessages != 1 || handler.LastChatImages != 0)
                 throw new InvalidOperationException("Typed chat message failed");
             Clipboard.SetText("剪贴板提问");
@@ -105,6 +106,7 @@ public partial class MainWindow
             var restored = new HistoryStore(uri, "tester", folder.FullName);
             if (restored.History.Items.Count != 1 || restored.History.Items[0].AiText != "重答正文" ||
                 restored.History.Chats.Count != 6 || restored.History.Chats[0].Text != "第一问" ||
+                restored.History.Chats[1].Reasoning != "原始思考：第一问" ||
                 restored.History.Chats[4].Images.Length != 1 ||
                 new HistoryStore(uri, "other", folder.FullName).History.Items.Count != 0 ||
                 new HistoryStore(uri, "other", folder.FullName).History.Chats.Count != 0)
@@ -137,6 +139,17 @@ public partial class MainWindow
                 LastChatImages = last.TryGetProperty("images", out var images) ? images.GetArrayLength() : 0;
                 string chatText = last.GetProperty("text").GetString() ?? "";
                 string reply = LastChatImages > 0 ? "已收到图片" : "回复：" + chatText;
+                string thoughts = "原始思考：" + chatText;
+                if (data.TryGetProperty("stream", out var streaming) && streaming.ValueKind == JsonValueKind.True)
+                {
+                    var lines = string.Join("\n",
+                        JsonSerializer.Serialize(new { type = "meta", model = "smoke-model", effort = "low", truncated = 0, context_tokens = 10, context_limit = 1000000, max_output = 384000 }),
+                        JsonSerializer.Serialize(new { type = "reasoning", delta = "原始思考：" }),
+                        JsonSerializer.Serialize(new { type = "reasoning", delta = chatText }),
+                        JsonSerializer.Serialize(new { type = "content", delta = reply }),
+                        JsonSerializer.Serialize(new { type = "done", content = reply, reasoning = thoughts, finish_reason = "stop" })) + "\n";
+                    return new HttpResponseMessage { Content = new StringContent(lines, Encoding.UTF8, "application/x-ndjson") };
+                }
                 var payload = JsonSerializer.Serialize(new
                 {
                     role = "assistant", content = reply, truncated = 0,

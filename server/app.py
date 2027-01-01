@@ -490,6 +490,7 @@ class ChatRequest(BaseModel):
     messages: list[ChatMessage] = Field(min_length=1, max_length=500)
     model: str | None = Field(None, max_length=200)
     effort: str | None = Field(None, max_length=20)
+    stream: bool = False
 
 
 @api.post("/api/chat")
@@ -517,6 +518,46 @@ async def chat(d: ChatRequest, u=Depends(user)):
             m["images"] = await asyncio.to_thread(
                 lambda items: [model.check_chat_image(x) for x in items], m["images"]
             )
+    meta = dict(
+        type="meta",
+        model=cfg["model"],
+        effort=effort,
+        truncated=truncated,
+        context_tokens=context_tokens,
+        context_limit=model.CHAT_CONTEXT,
+        max_output=model.CHAT_OUTPUT,
+    )
+    if d.stream:
+        def line(payload):
+            return json.dumps(payload, ensure_ascii=False) + "\n"
+
+        async def stream():
+            try:
+                async with gate:
+                    await user("Bearer " + u["token"])
+                    yield line(meta)
+                    try:
+                        async for item in model.chat_stream(cfg, kept):
+                            yield line(item)
+                    except HTTPException as exc:
+                        event(u["name"], 0, "对话失败")
+                        yield line({"type": "error", "detail": exc.detail})
+                        return
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        event(u["name"], 0, "对话失败")
+                        yield line({"type": "error", "detail": "AI 回复中断，请重试"})
+                        return
+                    event(u["name"], 0, "对话", (time.monotonic() - start) * 1000)
+            except HTTPException as exc:
+                yield line({"type": "error", "detail": exc.detail})
+
+        return StreamingResponse(
+            stream(),
+            media_type="application/x-ndjson",
+            headers={"X-Accel-Buffering": "no"},
+        )
     async with gate:
         await user("Bearer " + u["token"])
         try:

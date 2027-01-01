@@ -19,25 +19,71 @@ internal sealed record EditedAnswer(string Text, string Explanation, bool Shorte
 // A chat message sent to or received from the configured model. Images are
 // compressed data URLs (PNG/JPEG); the encrypted local record keeps them so
 // later turns can include the same attachments in the conversation context.
-internal sealed record ChatTurn(DateTimeOffset Time, bool IsUser, string Text, string[] Images);
+internal sealed record ChatTurn(DateTimeOffset Time, bool IsUser, string Text, string[] Images)
+{
+    public string? Reasoning { get; init; }
+}
 
-internal sealed class ChatEntry
+internal sealed class ChatEntry : INotifyPropertyChanged
 {
     public DateTimeOffset Time { get; }
     public bool IsUser { get; }
     public bool IsAssistant => !IsUser;
-    public string Text { get; }
+    public string Text { get; private set; }
+    public string Reasoning { get; private set; }
     public string[] Images { get; }
     public string Header => Time.LocalDateTime.ToString("MM/dd HH:mm");
     public bool ShowText => !string.IsNullOrWhiteSpace(Text);
+    public bool HasReasoning => !string.IsNullOrWhiteSpace(Reasoning);
     public bool HasImages => Images.Length > 0;
+    public bool IsStreaming { get; private set; }
+    public string Notice { get; private set; } = "";
+    public string State => Notice.Length > 0 ? Notice
+        : IsStreaming && !ShowText && !HasReasoning ? "AI 正在思考…" : "";
+    public string ReasoningHeader => IsStreaming && !ShowText ? "原始思考 · 生成中" : "原始思考";
+    public event PropertyChangedEventHandler? PropertyChanged;
 
-    public ChatEntry(DateTimeOffset time, bool isUser, string text, string[] images)
+    public ChatEntry(DateTimeOffset time, bool isUser, string text, string[] images,
+        string reasoning = "", bool streaming = false)
     {
         Time = time;
         IsUser = isUser;
         Text = text;
         Images = images;
+        Reasoning = reasoning;
+        IsStreaming = streaming;
+    }
+
+    void Notify() => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(null));
+
+    public void AppendReasoning(string delta)
+    {
+        if (string.IsNullOrEmpty(delta)) return;
+        Reasoning += delta;
+        Notify();
+    }
+
+    public void AppendContent(string delta)
+    {
+        if (string.IsNullOrEmpty(delta)) return;
+        Text += delta;
+        Notify();
+    }
+
+    internal void Complete(string content, string reasoning)
+    {
+        IsStreaming = false;
+        Notice = "";
+        if (!string.IsNullOrEmpty(content)) Text = content;
+        if (!string.IsNullOrEmpty(reasoning)) Reasoning = reasoning;
+        Notify();
+    }
+
+    internal void Fail(string notice)
+    {
+        IsStreaming = false;
+        Notice = notice;
+        Notify();
     }
 }
 
@@ -151,7 +197,7 @@ internal sealed class AnswerHistory
         if (chats != null)
         {
             foreach (var turn in chats.TakeLast(ChatLimit))
-                Chats.Add(new ChatEntry(turn.Time, turn.IsUser, turn.Text ?? "", turn.Images ?? Array.Empty<string>()));
+                Chats.Add(new ChatEntry(turn.Time, turn.IsUser, turn.Text ?? "", turn.Images ?? Array.Empty<string>(), turn.Reasoning ?? ""));
         }
         TrimChats();
     }
@@ -240,13 +286,46 @@ internal sealed class AnswerHistory
         return entry;
     }
 
+    public ChatEntry BeginAssistantChat()
+    {
+        var entry = new ChatEntry(DateTimeOffset.Now, false, "", Array.Empty<string>(), "", streaming: true);
+        Chats.Add(entry);
+        TrimChats();
+        return entry;
+    }
+
+    public void FinishChat(ChatEntry entry, string content, string reasoning)
+    {
+        if (!Chats.Contains(entry)) return;
+        entry.Complete(content, reasoning);
+        TrimChats();
+        Changed?.Invoke();
+    }
+
+    public void FailChat(ChatEntry entry, string notice)
+    {
+        if (!Chats.Contains(entry)) return;
+        entry.Fail(notice);
+        Changed?.Invoke();
+    }
+
+    public void RemoveChat(ChatEntry entry)
+    {
+        if (Chats.Remove(entry)) Changed?.Invoke();
+    }
+
     public IReadOnlyList<ChatMessage> ChatMessages() => Chats
-        .Where(c => !string.IsNullOrWhiteSpace(c.Text) || c.Images.Length > 0)
+        .Where(c => !c.IsStreaming && (c.ShowText || c.HasImages))
         .Select(c => new ChatMessage(c.IsUser ? "user" : "assistant", c.Text, c.Images))
         .ToArray();
 
-    public ChatTurn[] SnapshotChats() => Chats.TakeLast(ChatLimit)
-        .Select(c => new ChatTurn(c.Time, c.IsUser, c.Text, c.Images)).ToArray();
+    public ChatTurn[] SnapshotChats() => Chats
+        .Where(c => c.ShowText || c.HasImages || c.HasReasoning)
+        .TakeLast(ChatLimit)
+        .Select(c => new ChatTurn(c.Time, c.IsUser, c.Text, c.Images)
+        {
+            Reasoning = string.IsNullOrEmpty(c.Reasoning) ? null : c.Reasoning
+        }).ToArray();
 
     public static int EstimateTokens(string? text)
     {
@@ -266,7 +345,7 @@ internal sealed class AnswerHistory
         {
             var chat = Chats[i];
             long t = EstimateTokens(chat.Text) + 1500L * chat.Images.Length;
-            long b = chat.Text.Length + chat.Images.Sum(x => (long)x.Length) + 64;
+            long b = chat.Text.Length + chat.Reasoning.Length + chat.Images.Sum(x => (long)x.Length) + 64;
             if (i < Chats.Count - 1 && (tokens + t > ChatContextTokens || bytes + b > ChatBytes)) break;
             tokens += t;
             bytes += b;

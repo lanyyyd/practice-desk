@@ -1,4 +1,4 @@
-import asyncio, io, base64
+import asyncio, io, base64, json
 import httpx, pytest
 from PIL import Image
 from fastapi.testclient import TestClient
@@ -1159,3 +1159,128 @@ def test_chat_validation_context_and_provider_selection(client, monkeypatch):
         ).status_code
         == 503
     )
+
+
+def test_chat_stream_parses_reasoning_content(monkeypatch):
+    monkeypatch.setattr(model, "check_url", lambda u: None)
+    seen = {}
+    sse = [
+        'data: {"choices":[{"delta":{"reasoning_content":"先想"}}]}',
+        'data: {"choices":[{"delta":{"reasoning_content":"一下"}}]}',
+        'data: {"choices":[{"delta":{"content":"答案"}}]}',
+        'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3}}',
+        "data: [DONE]",
+    ]
+
+    class FakeResponse:
+        headers = {"content-type": "text/event-stream"}
+
+        def raise_for_status(self):
+            pass
+
+        async def aiter_lines(self):
+            for line in sse:
+                yield line
+
+    class FakeStream:
+        async def __aenter__(self):
+            return FakeResponse()
+
+        async def __aexit__(self, *args):
+            return False
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, method, url, json, headers):
+            seen.update(url=url, json=json, headers=headers)
+            return FakeStream()
+
+    monkeypatch.setattr(model.httpx, "AsyncClient", FakeClient)
+    cfg = dict(
+        app.DEFAULT,
+        base="https://example.com/v1",
+        key="test",
+        model="demo",
+        effort="max",
+        vision=True,
+    )
+
+    async def collect():
+        return [
+            item
+            async for item in model.chat_stream(
+                cfg, [{"role": "user", "text": "问题", "images": []}]
+            )
+        ]
+
+    events = asyncio.run(collect())
+    assert seen["url"] == "https://example.com/v1/chat/completions"
+    assert seen["json"]["stream"] is True
+    assert seen["json"]["max_tokens"] == 384000
+    assert seen["json"]["reasoning_effort"] == "max"
+    assert [x["type"] for x in events] == ["reasoning", "reasoning", "content", "done"]
+    assert events[0]["delta"] == "先想" and events[1]["delta"] == "一下"
+    assert events[2]["delta"] == "答案"
+    assert events[-1]["content"] == "答案"
+    assert events[-1]["reasoning"] == "先想一下"
+    assert events[-1]["usage"] == {"prompt_tokens": 3}
+    assert events[-1]["finish_reason"] == "stop"
+
+
+def test_chat_endpoint_streams_ndjson_and_errors(client, monkeypatch):
+    monkeypatch.setitem(app.config, "key", "sk-test")
+    monkeypatch.setitem(app.config, "model", "model-a")
+    monkeypatch.setitem(app.config, "models", ["model-a", "model-b"])
+
+    async def fake_stream(cfg, messages):
+        yield {"type": "reasoning", "delta": "原始思考"}
+        yield {"type": "content", "delta": "回答"}
+        yield {
+            "type": "done",
+            "content": "回答",
+            "reasoning": "原始思考",
+            "usage": None,
+            "finish_reason": "stop",
+        }
+
+    monkeypatch.setattr(model, "chat_stream", fake_stream)
+    r = client.post(
+        "/api/chat",
+        json={
+            "messages": [{"role": "user", "text": "你好", "images": []}],
+            "model": "model-b",
+            "effort": "high",
+            "stream": True,
+        },
+    )
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("application/x-ndjson")
+    lines = [json.loads(x) for x in r.text.splitlines() if x.strip()]
+    assert [x["type"] for x in lines] == ["meta", "reasoning", "content", "done"]
+    assert lines[0]["model"] == "model-b" and lines[0]["effort"] == "high"
+    assert lines[0]["context_limit"] == 1000000 and lines[0]["max_output"] == 384000
+    assert lines[1]["delta"] == "原始思考" and lines[2]["delta"] == "回答"
+    assert lines[3]["content"] == "回答" and lines[3]["reasoning"] == "原始思考"
+
+    async def broken(cfg, messages):
+        if False:
+            yield
+        raise model.HTTPException(502, "模型接口返回 500，请检查配置和额度")
+
+    monkeypatch.setattr(model, "chat_stream", broken)
+    r = client.post(
+        "/api/chat",
+        json={"messages": [{"role": "user", "text": "你好", "images": []}], "stream": True},
+    )
+    assert r.status_code == 200
+    lines = [json.loads(x) for x in r.text.splitlines() if x.strip()]
+    assert lines[0]["type"] == "meta"
+    assert lines[-1] == {"type": "error", "detail": "模型接口返回 500，请检查配置和额度"}

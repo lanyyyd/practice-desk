@@ -21,7 +21,8 @@ public sealed class ApiException : Exception
 }
 
 public sealed record ChatMessage(string Role, string Text, string[] Images);
-public sealed record ChatReply(string Content, int Truncated, int ContextTokens, int ContextLimit, int MaxOutput);
+public sealed record ChatReply(string Content, string Reasoning, int Truncated, int ContextTokens, int ContextLimit, int MaxOutput);
+public sealed record ChatStreamHandlers(Action<string> OnReasoning, Action<string> OnContent);
 
 internal static class AnswerFeed
 {
@@ -144,8 +145,12 @@ internal static class AnswerFeed
     }
 
     public static async Task<ChatReply> Chat(HttpClient http, IReadOnlyList<ChatMessage> messages,
-        string? model, string? effort, CancellationToken token)
+        string? model, string? effort, CancellationToken token,
+        Action<string>? onReasoning = null, Action<string>? onContent = null)
     {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromMinutes(20));
+        var ct = deadline.Token;
         var body = new Dictionary<string, object?>
         {
             ["messages"] = messages.Select(m => new Dictionary<string, object?>
@@ -154,25 +159,77 @@ internal static class AnswerFeed
                 ["text"] = m.Text,
                 ["images"] = m.Images,
             }).ToArray(),
+            ["stream"] = true,
         };
         if (!string.IsNullOrWhiteSpace(model)) body["model"] = model;
         if (!string.IsNullOrWhiteSpace(effort)) body["effort"] = effort;
-        using var content = Json(body);
-        using var response = await http.PostAsync("api/chat", content, token);
+        using var request = new HttpRequestMessage(HttpMethod.Post, "api/chat") { Content = Json(body) };
+        using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
         if (response.StatusCode == HttpStatusCode.NotFound)
             throw new InvalidOperationException("请先更新练习桌服务端以使用 AI 对话。");
-        await CheckResponse(response, token);
-        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
-        var root = doc.RootElement;
-        string contentText = root.TryGetProperty("content", out var reply) && reply.ValueKind == JsonValueKind.String
-            ? reply.GetString() ?? "" : "";
-        if (string.IsNullOrWhiteSpace(contentText))
-            throw new InvalidDataException("AI 没有返回有效回复");
-        int Number(string name, int fallback) =>
-            root.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number &&
-            value.TryGetInt32(out var number) ? number : fallback;
-        return new ChatReply(contentText, Number("truncated", 0), Number("context_tokens", 0),
-            Number("context_limit", 1000000), Number("max_output", 384000));
+        await CheckResponse(response, ct);
+        if (response.Content.Headers.ContentType?.MediaType != "application/x-ndjson")
+        {
+            // Servers before v0.2.7 answer with a single JSON object.
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+            var root = doc.RootElement;
+            string contentText = root.TryGetProperty("content", out var reply) && reply.ValueKind == JsonValueKind.String
+                ? reply.GetString() ?? "" : "";
+            if (string.IsNullOrWhiteSpace(contentText))
+                throw new InvalidDataException("AI 没有返回有效回复");
+            int Number(string name, int fallback) =>
+                root.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number &&
+                value.TryGetInt32(out var number) ? number : fallback;
+            return new ChatReply(contentText, "", Number("truncated", 0), Number("context_tokens", 0),
+                Number("context_limit", 1000000), Number("max_output", 384000));
+        }
+        using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(ct));
+        string content = "", reasoning = "";
+        int truncated = 0, contextTokens = 0, contextLimit = 1000000, maxOutput = 384000;
+        while (await reader.ReadLineAsync(ct) is string line)
+        {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            using var doc = JsonDocument.Parse(line);
+            var root = doc.RootElement;
+            string type = root.TryGetProperty("type", out var kind) && kind.ValueKind == JsonValueKind.String
+                ? kind.GetString() ?? "" : "";
+            string Delta() => root.TryGetProperty("delta", out var delta) && delta.ValueKind == JsonValueKind.String
+                ? delta.GetString() ?? "" : "";
+            int Number(string name, int fallback) =>
+                root.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number &&
+                value.TryGetInt32(out var number) ? number : fallback;
+            if (type == "meta")
+            {
+                truncated = Number("truncated", truncated);
+                contextTokens = Number("context_tokens", contextTokens);
+                contextLimit = Number("context_limit", contextLimit);
+                maxOutput = Number("max_output", maxOutput);
+            }
+            else if (type == "reasoning")
+            {
+                var delta = Delta();
+                if (delta.Length > 0) { reasoning += delta; onReasoning?.Invoke(delta); }
+            }
+            else if (type == "content")
+            {
+                var delta = Delta();
+                if (delta.Length > 0) { content += delta; onContent?.Invoke(delta); }
+            }
+            else if (type == "done")
+            {
+                if (root.TryGetProperty("content", out var final) && final.ValueKind == JsonValueKind.String)
+                    content = final.GetString() ?? content;
+                if (root.TryGetProperty("reasoning", out var thoughts) && thoughts.ValueKind == JsonValueKind.String)
+                    reasoning = thoughts.GetString() ?? reasoning;
+                return new ChatReply(content, reasoning, truncated, contextTokens, contextLimit, maxOutput);
+            }
+            else if (type == "error")
+            {
+                string detail = root.TryGetProperty("detail", out var value) ? value.ToString() : "AI 回复中断，请重试";
+                throw new InvalidOperationException(detail);
+            }
+        }
+        throw new EndOfStreamException("服务器未返回完整回复");
     }
 
     static Result Decode(string value)

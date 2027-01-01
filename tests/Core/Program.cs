@@ -278,10 +278,35 @@ using (var chatClient = new HttpClient(new ChatHandler()) { BaseAddress = new Ur
 {
     var chatReply = AnswerFeed.Chat(chatClient, [new ChatMessage("user", "你好", [])], "model-b", "high", default)
         .GetAwaiter().GetResult();
-    Check(chatReply.Content == "对话结果" && chatReply.ContextLimit == 1000000 && chatReply.MaxOutput == 384000 &&
+    Check(chatReply.Content == "对话结果" && chatReply.Reasoning == "" &&
+          chatReply.ContextLimit == 1000000 && chatReply.MaxOutput == 384000 &&
           chatReply.Truncated == 0 && chatReply.ContextTokens == 12);
 }
-Console.WriteLine("Chat context, merging, limits and request payload OK");
+using (var streamClient = new HttpClient(new StreamingChatHandler()) { BaseAddress = new Uri("http://localhost/") })
+{
+    var reasoning = new System.Text.StringBuilder();
+    var content = new System.Text.StringBuilder();
+    var streamed = AnswerFeed.Chat(streamClient, [new ChatMessage("user", "你好", [])], "model-b", "high", default,
+        d => reasoning.Append(d), d => content.Append(d)).GetAwaiter().GetResult();
+    Check(streamed.Content == "流式回答" && streamed.Reasoning == "先思考" &&
+          reasoning.ToString() == "先思考" && content.ToString() == "流式回答" &&
+          streamed.Truncated == 2 && streamed.ContextTokens == 50 &&
+          streamed.ContextLimit == 1000000 && streamed.MaxOutput == 384000);
+}
+using (var errorClient = new HttpClient(new ErrorChatHandler()) { BaseAddress = new Uri("http://localhost/") })
+{
+    try
+    {
+        AnswerFeed.Chat(errorClient, [new ChatMessage("user", "你好", [])], null, null, default)
+            .GetAwaiter().GetResult();
+        throw new Exception("Stream error accepted");
+    }
+    catch (InvalidOperationException ex)
+    {
+        Check(ex.Message == "模型接口返回 500，请检查配置和额度");
+    }
+}
+Console.WriteLine("Chat context, streaming reasoning, merging, limits and request payload OK");
 
 sealed class ChatHandler : HttpMessageHandler
 {
@@ -292,7 +317,8 @@ sealed class ChatHandler : HttpMessageHandler
         var data = doc.RootElement;
         var message = data.GetProperty("messages")[0];
         if (message.GetProperty("role").GetString() != "user" || message.GetProperty("text").GetString() != "你好" ||
-            data.GetProperty("model").GetString() != "model-b" || data.GetProperty("effort").GetString() != "high")
+            data.GetProperty("model").GetString() != "model-b" || data.GetProperty("effort").GetString() != "high" ||
+            !data.GetProperty("stream").GetBoolean())
             throw new InvalidDataException("Incorrect chat payload");
         return new HttpResponseMessage
         {
@@ -301,6 +327,38 @@ sealed class ChatHandler : HttpMessageHandler
                 System.Text.Encoding.UTF8, "application/json")
         };
     }
+}
+
+sealed class StreamingChatHandler : HttpMessageHandler
+{
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+    {
+        using var doc = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+        if (!doc.RootElement.GetProperty("stream").GetBoolean() || request.RequestUri!.AbsolutePath != "/api/chat")
+            throw new InvalidDataException("Chat was not streamed");
+        string lines = string.Join("\n",
+            "{\"type\":\"meta\",\"truncated\":2,\"context_tokens\":50,\"context_limit\":1000000,\"max_output\":384000}",
+            "{\"type\":\"reasoning\",\"delta\":\"先思\"}",
+            "{\"type\":\"reasoning\",\"delta\":\"考\"}",
+            "{\"type\":\"content\",\"delta\":\"流式\"}",
+            "{\"type\":\"content\",\"delta\":\"回答\"}",
+            "{\"type\":\"done\",\"content\":\"流式回答\",\"reasoning\":\"先思考\"}") + "\n";
+        return new HttpResponseMessage
+        {
+            Content = new StringContent(lines, System.Text.Encoding.UTF8, "application/x-ndjson")
+        };
+    }
+}
+
+sealed class ErrorChatHandler : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) =>
+        Task.FromResult(new HttpResponseMessage
+        {
+            Content = new StringContent(
+                "{\"type\":\"meta\"}\n{\"type\":\"error\",\"detail\":\"模型接口返回 500，请检查配置和额度\"}\n",
+                System.Text.Encoding.UTF8, "application/x-ndjson")
+        });
 }
 
 sealed class ReviseHandler : HttpMessageHandler

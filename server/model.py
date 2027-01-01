@@ -244,12 +244,7 @@ def check_chat_image(data):
     return "data:image/" + kind + ";base64," + body
 
 
-async def chat(config, messages):
-    if not config.get("key") or not config.get("model"):
-        raise HTTPException(503, "请管理员先配置 AI 模型")
-    effort = config.get("effort") or DEFAULT_EFFORT
-    if effort not in EFFORTS:
-        raise HTTPException(422, "所选思考强度不可用")
+def chat_payload(messages):
     payload = []
     for message in messages:
         images = message.get("images") or []
@@ -264,6 +259,24 @@ async def chat(config, messages):
         else:
             content = text
         payload.append({"role": message["role"], "content": content})
+    return payload
+
+
+def chat_text(content):
+    if isinstance(content, list):
+        return "".join(
+            part.get("text", "") for part in content if isinstance(part, dict)
+        )
+    return content or ""
+
+
+async def chat(config, messages):
+    if not config.get("key") or not config.get("model"):
+        raise HTTPException(503, "请管理员先配置 AI 模型")
+    effort = config.get("effort") or DEFAULT_EFFORT
+    if effort not in EFFORTS:
+        raise HTTPException(422, "所选思考强度不可用")
+    payload = chat_payload(messages)
     try:
         async with asyncio.timeout(CHAT_TIMEOUT):
             await asyncio.to_thread(check_url, config["base"])
@@ -283,18 +296,119 @@ async def chat(config, messages):
                 res.raise_for_status()
                 data = res.json()
                 choice = data["choices"][0]
-                content = choice["message"].get("content")
-                if isinstance(content, list):
-                    content = "".join(
-                        part.get("text", "")
-                        for part in content
-                        if isinstance(part, dict)
-                    )
                 return (
-                    (content or "").strip(),
+                    chat_text(choice["message"].get("content")).strip(),
                     data.get("usage"),
                     choice.get("finish_reason"),
                 )
+    except (TimeoutError, httpx.TimeoutException):
+        raise HTTPException(504, "AI 请求超时") from None
+    except HTTPException:
+        raise
+    except httpx.HTTPStatusError as e:
+        raise HTTPException(
+            502, f"模型接口返回 {e.response.status_code}，请检查配置和额度"
+        ) from None
+    except Exception:
+        raise HTTPException(502, "模型连接或返回格式异常") from None
+
+
+async def chat_stream(config, messages):
+    """Yield normalized {"type": "reasoning|content|done", ...} events."""
+    if not config.get("key") or not config.get("model"):
+        raise HTTPException(503, "请管理员先配置 AI 模型")
+    effort = config.get("effort") or DEFAULT_EFFORT
+    if effort not in EFFORTS:
+        raise HTTPException(422, "所选思考强度不可用")
+    payload = chat_payload(messages)
+    try:
+        await asyncio.wait_for(asyncio.to_thread(check_url, config["base"]), 30)
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(CHAT_TIMEOUT, connect=30), trust_env=False
+        ) as client:
+            async with client.stream(
+                "POST",
+                config["base"].rstrip("/") + "/chat/completions",
+                json=dict(
+                    model=config["model"],
+                    reasoning_effort=effort,
+                    max_tokens=CHAT_OUTPUT,
+                    stream=True,
+                    messages=payload,
+                ),
+                headers={"Authorization": "Bearer " + config["key"]},
+            ) as res:
+                res.raise_for_status()
+                kind = (res.headers.get("content-type") or "").lower()
+                content = ""
+                reasoning = ""
+                usage = None
+                finish = None
+                if "text/event-stream" not in kind:
+                    # Some compatible providers ignore stream=true and return JSON.
+                    data = json.loads(await res.aread())
+                    choices = data.get("choices") or [{}]
+                    choice = choices[0] or {}
+                    message = choice.get("message") or {}
+                    reasoning = (
+                        chat_text(message.get("reasoning_content"))
+                        or chat_text(message.get("reasoning"))
+                    ).strip()
+                    content = chat_text(message.get("content")).strip()
+                    usage = data.get("usage")
+                    finish = choice.get("finish_reason")
+                    if reasoning:
+                        yield {"type": "reasoning", "delta": reasoning}
+                    if content:
+                        yield {"type": "content", "delta": content}
+                    yield {
+                        "type": "done",
+                        "content": content,
+                        "reasoning": reasoning,
+                        "usage": usage,
+                        "finish_reason": finish,
+                    }
+                    return
+                async for raw in res.aiter_lines():
+                    line = raw.strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_line = line[5:].strip()
+                    if data_line == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_line)
+                    except ValueError:
+                        continue
+                    if not isinstance(chunk, dict):
+                        continue
+                    if chunk.get("usage"):
+                        usage = chunk["usage"]
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    choice = choices[0] or {}
+                    delta = choice.get("delta") or {}
+                    think = delta.get("reasoning_content")
+                    if not think:
+                        think = delta.get("reasoning")
+                    think = chat_text(think)
+                    text = chat_text(delta.get("content"))
+                    if think:
+                        reasoning += think
+                        yield {"type": "reasoning", "delta": think}
+                    if text:
+                        content += text
+                        yield {"type": "content", "delta": text}
+                    if choice.get("finish_reason"):
+                        finish = choice["finish_reason"]
+                yield {
+                    "type": "done",
+                    "content": content,
+                    "reasoning": reasoning,
+                    "usage": usage,
+                    "finish_reason": finish,
+                }
     except (TimeoutError, httpx.TimeoutException):
         raise HTTPException(504, "AI 请求超时") from None
     except HTTPException:

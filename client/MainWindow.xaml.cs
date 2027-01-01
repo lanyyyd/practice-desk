@@ -501,8 +501,9 @@ public partial class MainWindow : Window
         history = new AnswerHistory();
     }
 
-    Task<ChatReply> ChatWithAi(IReadOnlyList<ChatMessage> messages, CancellationToken token) =>
-        AnswerFeed.Chat(chatHttp ?? http, messages, SelectedModel(), SelectedEffort(), token);
+    Task<ChatReply> ChatWithAi(IReadOnlyList<ChatMessage> messages, ChatStreamHandlers handlers, CancellationToken token) =>
+        AnswerFeed.Chat(chatHttp ?? http, messages, SelectedModel(), SelectedEffort(), token,
+            handlers.OnReasoning, handlers.OnContent);
 
     async Task<string> ReviseShort(HistoryEntry entry, bool shorten, CancellationToken token)
     {

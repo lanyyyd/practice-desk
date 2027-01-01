@@ -25,7 +25,7 @@ public partial class HistoryWindow : Window
 
     readonly AnswerHistory history;
     readonly Func<HistoryEntry, bool, CancellationToken, Task<string>> revise;
-    readonly Func<IReadOnlyList<ChatMessage>, CancellationToken, Task<ChatReply>> sendChat;
+    readonly Func<IReadOnlyList<ChatMessage>, ChatStreamHandlers, CancellationToken, Task<ChatReply>> sendChat;
     readonly CancellationTokenSource actions = new();
     CancellationTokenSource chatCancel = new();
     CancellationToken chatToken;
@@ -35,7 +35,7 @@ public partial class HistoryWindow : Window
 
     internal HistoryWindow(AnswerHistory history, HistoryStore? store,
         Func<HistoryEntry, bool, CancellationToken, Task<string>> revise,
-        Func<IReadOnlyList<ChatMessage>, CancellationToken, Task<ChatReply>> chat)
+        Func<IReadOnlyList<ChatMessage>, ChatStreamHandlers, CancellationToken, Task<ChatReply>> chat)
     {
         this.history = history;
         this.revise = revise;
@@ -252,22 +252,39 @@ public partial class HistoryWindow : Window
         ChatInput.IsEnabled = SendChatButton.IsEnabled = false;
         ChatStatus.Text = "AI 正在思考…";
         history.AddChat(true, text, images);
+        var messages = history.ChatMessages();
+        var assistant = history.BeginAssistantChat();
         try
         {
-            var reply = await sendChat(history.ChatMessages(), token);
+            var handlers = new ChatStreamHandlers(assistant.AppendReasoning, assistant.AppendContent);
+            var reply = await sendChat(messages, handlers, token);
             if (token.IsCancellationRequested || closed) return;
-            history.AddChat(false, reply.Content, Array.Empty<string>());
+            if (string.IsNullOrWhiteSpace(reply.Content) && string.IsNullOrWhiteSpace(reply.Reasoning))
+                throw new InvalidOperationException("AI 没有返回有效回复");
+            history.FinishChat(assistant, reply.Content, reply.Reasoning);
             ChatStatus.Text = reply.Truncated > 0
                 ? $"已按 {reply.ContextLimit:N0} token 上限省略最早的 {reply.Truncated} 条上下文（当前约 {reply.ContextTokens:N0} token）"
                 : "";
         }
         catch (OperationCanceledException)
         {
-            if (!closed) ChatStatus.Text = token.IsCancellationRequested ? "" : "AI 回复超时，请重试。";
+            if (!closed)
+            {
+                string notice = token.IsCancellationRequested ? "" : "AI 回复超时，请重试。";
+                if (token.IsCancellationRequested && !assistant.ShowText && !assistant.HasReasoning)
+                    history.RemoveChat(assistant);
+                else
+                    history.FailChat(assistant, notice);
+                ChatStatus.Text = notice;
+            }
         }
         catch (Exception ex)
         {
-            if (!closed) ChatStatus.Text = "发送失败：" + ex.Message;
+            if (!closed)
+            {
+                history.FailChat(assistant, "发送失败：" + ex.Message);
+                ChatStatus.Text = "发送失败：" + ex.Message;
+            }
         }
         finally
         {
