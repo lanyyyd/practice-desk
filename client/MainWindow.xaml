@@ -67,7 +67,7 @@
   </UniformGrid>
   <UniformGrid Columns="2">
    <StackPanel Margin="0,0,14,0"><TextBlock Text="白色背景不透明度"/><Slider x:Name="OpacitySlider" Margin="0,8" Maximum="100" ValueChanged="StyleChanged"/></StackPanel>
-   <StackPanel><TextBlock Text="字号 · 12–36"/><Slider x:Name="Size" Margin="0,8" Minimum="12" Maximum="36" Value="19" ValueChanged="StyleChanged"/></StackPanel>
+   <StackPanel><TextBlock Text="字号 · 6–36"/><Slider x:Name="Size" Margin="0,8" Minimum="6" Maximum="36" Value="12" ValueChanged="StyleChanged"/></StackPanel>
   </UniformGrid>
   <DockPanel Margin="0,6,0,0">
    <TextBlock DockPanel.Dock="Right" Foreground="#08766F" FontWeight="SemiBold"

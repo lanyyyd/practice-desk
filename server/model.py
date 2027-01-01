@@ -56,12 +56,13 @@ async def invoke(config, prompt, content):
             ) as client:
                 body = dict(
                     model=config["model"],
-                    reasoning_effort=effort,
                     messages=[
                         dict(role="system", content=prompt),
                         dict(role="user", content=content),
                     ],
                 )
+                if effort != "minimal":
+                    body["reasoning_effort"] = effort
                 if config.get("json_mode"):
                     body["response_format"] = {"type": "json_object"}
                 res = await client.post(
@@ -283,14 +284,16 @@ async def chat(config, messages):
             async with httpx.AsyncClient(
                 timeout=CHAT_TIMEOUT, trust_env=False
             ) as client:
+                body = dict(
+                    model=config["model"],
+                    max_tokens=CHAT_OUTPUT,
+                    messages=payload,
+                )
+                if effort != "minimal":
+                    body["reasoning_effort"] = effort
                 res = await client.post(
                     config["base"].rstrip("/") + "/chat/completions",
-                    json=dict(
-                        model=config["model"],
-                        reasoning_effort=effort,
-                        max_tokens=CHAT_OUTPUT,
-                        messages=payload,
-                    ),
+                    json=body,
                     headers={"Authorization": "Bearer " + config["key"]},
                 )
                 res.raise_for_status()
@@ -326,16 +329,18 @@ async def chat_stream(config, messages):
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(CHAT_TIMEOUT, connect=30), trust_env=False
         ) as client:
+            body = dict(
+                model=config["model"],
+                max_tokens=CHAT_OUTPUT,
+                stream=True,
+                messages=payload,
+            )
+            if effort != "minimal":
+                body["reasoning_effort"] = effort
             async with client.stream(
                 "POST",
                 config["base"].rstrip("/") + "/chat/completions",
-                json=dict(
-                    model=config["model"],
-                    reasoning_effort=effort,
-                    max_tokens=CHAT_OUTPUT,
-                    stream=True,
-                    messages=payload,
-                ),
+                json=body,
                 headers={"Authorization": "Bearer " + config["key"]},
             ) as res:
                 res.raise_for_status()

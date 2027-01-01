@@ -283,7 +283,8 @@ def test_provider_reasoning_effort_defaults_and_values(monkeypatch):
     asyncio.run(model.solve(base, q))
     for effort in ("minimal", "low", "high", "max"):
         asyncio.run(model.solve(dict(base, effort=effort), q))
-    assert seen == ["low", "minimal", "low", "high", "max"]
+    # minimal omits the parameter entirely instead of sending "minimal".
+    assert seen == ["low", None, "low", "high", "max"]
     with pytest.raises(Exception):
         asyncio.run(model.solve(dict(base, effort="medium"), q))
 
@@ -1284,3 +1285,62 @@ def test_chat_endpoint_streams_ndjson_and_errors(client, monkeypatch):
     lines = [json.loads(x) for x in r.text.splitlines() if x.strip()]
     assert lines[0]["type"] == "meta"
     assert lines[-1] == {"type": "error", "detail": "模型接口返回 500，请检查配置和额度"}
+
+
+def test_chat_stream_minimal_omits_effort(monkeypatch):
+    monkeypatch.setattr(model, "check_url", lambda u: None)
+    seen = {}
+
+    class FakeResponse:
+        headers = {"content-type": "application/json"}
+
+        def raise_for_status(self):
+            pass
+
+        async def aread(self):
+            return json.dumps(
+                {"choices": [{"message": {"content": "好的"}, "finish_reason": "stop"}]}
+            ).encode()
+
+    class FakeStream:
+        async def __aenter__(self):
+            return FakeResponse()
+
+        async def __aexit__(self, *args):
+            return False
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, method, url, json, headers):
+            seen.update(json=json)
+            return FakeStream()
+
+    monkeypatch.setattr(model.httpx, "AsyncClient", FakeClient)
+    cfg = dict(
+        app.DEFAULT,
+        base="https://example.com/v1",
+        key="test",
+        model="demo",
+        effort="minimal",
+    )
+    events = asyncio.run(
+        _collect(
+            model.chat_stream(cfg, [{"role": "user", "text": "问题", "images": []}])
+        )
+    )
+    assert seen["json"]["stream"] is True
+    assert "reasoning_effort" not in seen["json"]
+    assert [x["type"] for x in events] == ["content", "done"]
+    assert events[-1]["content"] == "好的"
+
+
+async def _collect(gen):
+    return [item async for item in gen]

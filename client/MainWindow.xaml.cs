@@ -123,6 +123,8 @@ public partial class MainWindow : Window
     // Use deterministic cursor coordinates without moving the system pointer.
     void CheckPopup()
     {
+        if (Size.Value != 12 || Size.Minimum != 6 || Size.Maximum != 36)
+            throw new InvalidOperationException("Font size default or range changed");
         void Flush() => Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
         void AssertNear(Drawing.Point actual, Drawing.Point expected)
         {
@@ -576,7 +578,11 @@ public partial class MainWindow : Window
             WindowState = WindowState.Minimized;
             return;
         }
-        timer.Start(); Status.Text = "请切回绑定的网页。"; WindowState = WindowState.Minimized;
+        if (InstallHotkey())
+            Status.Text = "请切回绑定的网页（按 " + hotkey + " 可立即截图搜题）。";
+        else
+            Status.Text = "请切回绑定的网页（快捷键 " + hotkey + " 被占用，手动触发不可用）。";
+        timer.Start(); WindowState = WindowState.Minimized;
     }
     async void SelectArea(object sender, RoutedEventArgs e)
     {
@@ -608,7 +614,12 @@ public partial class MainWindow : Window
             WindowState = WindowState.Minimized;
             return;
         }
-        timer.Start(); Status.Text = "正在监测题区";
+        // Automatic monitoring also keeps the hotkey alive for instant capture.
+        if (InstallHotkey())
+            Status.Text = "正在监测题区（按 " + hotkey + " 立即截图搜题）";
+        else
+            Status.Text = "正在监测题区（快捷键 " + hotkey + " 被占用，手动触发不可用）";
+        timer.Start();
     }
     void CenterAnswer(object sender, RoutedEventArgs e)
     {
@@ -666,7 +677,8 @@ public partial class MainWindow : Window
         }
         var old = hotkey;
         hotkey = candidate;
-        if (manualRunning && !InstallHotkey())
+        bool running = manualRunning || timer.IsEnabled;
+        if (running && !InstallHotkey())
         {
             hotkey = old;
             Hotkey.Text = old.ToString();
@@ -678,7 +690,9 @@ public partial class MainWindow : Window
         SaveHotkey();
         Status.Text = manualRunning
             ? "手动模式已开启：按 " + hotkey + " 截取选区搜题。"
-            : "截图快捷键已设为 " + hotkey + "。";
+            : timer.IsEnabled
+                ? "快捷键已更新：按 " + hotkey + " 可立即截图搜题。"
+                : "截图快捷键已设为 " + hotkey + "。";
     }
     bool InstallHotkey()
     {
@@ -702,6 +716,8 @@ public partial class MainWindow : Window
             handled = true;
             if (manualRunning)
                 Dispatcher.BeginInvoke(new Action(() => { _ = ManualCaptureAsync(); }));
+            else if (timer.IsEnabled)
+                Dispatcher.BeginInvoke(new Action(() => { _ = ManualCaptureAsync(true); }));
         }
         return IntPtr.Zero;
     }
@@ -931,9 +947,14 @@ public partial class MainWindow : Window
 
     // ---------- manual capture ----------
 
-    async Task ManualCaptureAsync()
+    // Manual mode runs this on every hotkey press. While automatic monitoring
+    // is active (forced: true) the hotkey triggers one immediate capture and
+    // the monitor baseline is re-synced afterwards, so the timer neither
+    // re-submits the same page nor clears the freshly shown answer.
+    async Task ManualCaptureAsync(bool forced = false)
     {
-        if (!manualRunning || target == IntPtr.Zero || area.IsEmpty) return;
+        if ((!manualRunning && !forced) || target == IntPtr.Zero || area.IsEmpty) return;
+        bool keepAlive = manualRunning || forced;
         long seq = 0;
         try
         {
@@ -977,19 +998,29 @@ public partial class MainWindow : Window
                 if (!revision.Accept(seq)) return;
                 var image = q == null ? Convert.ToBase64String(ScreenApi.Png(bmp)) : null;
                 await Resolve(q, image, seq, false, preserve: true);
+                // Keep the automatic monitor baseline in sync so this exact
+                // page is treated as already answered by the timer.
+                if (!manualRunning && seq == revision.Current)
+                {
+                    var hash = Convert.ToHexString(SHA256.HashData(ScreenApi.Png(bmp)));
+                    previous = sent = hash;
+                    lastQuestion = q == null ? hash : JsonSerializer.Serialize(q);
+                }
             }
         }
         catch (FormatException)
         {
-            if (seq == revision.Current && manualRunning)
+            if (seq == revision.Current && keepAlive)
             {
                 ShowErrorStatus(seq, "截图内未包含题目");
-                Status.Text = "截图内未包含题目。按 " + hotkey + " 重新截图。";
+                Status.Text = manualRunning
+                    ? "截图内未包含题目。按 " + hotkey + " 重新截图。"
+                    : "截图内未包含题目，继续监测题区。";
             }
         }
         catch (Exception ex)
         {
-            if (seq == revision.Current && manualRunning)
+            if (seq == revision.Current && keepAlive)
             {
                 ClearStatus(seq);
                 Status.Text = ex.Message;
