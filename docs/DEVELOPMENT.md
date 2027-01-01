@@ -9,11 +9,20 @@
 - POST /api/login 接收 name、password。GET /api/banks 列出可用科目。GET /api/models 返回管理员预设、允许客户端切换的模型列表与默认模型，并返回所有模型开放思考强度 `efforts`（`low`、`high`、`max`）与 `default_effort`（`low`）。POST /api/resolve 接收 bank 与 question 或 image，后两者二选一；可选 model 字段须属于预设模型列表，否则返回 422；可选 effort 字段须为 low、high、max 之一（大小写不敏感），省略或留空按 low 处理，其他值返回 422。question 字段为 type、stem、options、blanks、complete。image 为 PNG 或 JPEG 的 Base64 字符串。HTTP 请求直接等待共享任务，无需单独轮询；相同题目按所选模型与思考强度分别合并，不同模型或不同强度不会互相复用答案。
 - 账号注册、停用和密码修改使用 /api/users。题库编辑、检索和下架分别为 /api/bank、/api/questions 和 /api/remove/{id}。/api/config 保存配置，models 字段为客户端可选模型列表。/api/admin/models 使用表单中的 Base URL 和 API Key 请求提供商 /models，返回可选模型供后台勾选，不落库。/api/test/text 和 /api/test/vision 测试真实提供商。
 
+## 聊天接口（v0.2.6）
+
+- `POST /api/chat` 需要登录，接收 `messages`（1–500 条，每条 `role` 为 user 或 assistant，`text` 最多 900000 字，`images` 为最多 4 个 `data:image/png;base64,...` 或 `data:image/jpeg;base64,...`），可附加 `model`、`effort`，校验规则与解题接口一致。最后一条必须为 user，所有消息不能为空。
+- 服务端用 `model.trim_chat` 从新到旧按 `estimate_tokens`（非 ASCII 字符按 1 token，ASCII 每 4 字符 1 token，每张图片按 1500 token）累计，保留不超过 `CHAT_CONTEXT = 1000000` token 的连续尾部消息，其余丢弃并在响应 `truncated` 返回条数。保留消息中的图片会验证格式与像素上限（600 万像素）；开启 vision 前不允许图片。响应包含 `content`、`model`、`effort`、`truncated`、`context_tokens`、`context_limit`、`max_output`、`usage`。
+- 上游仍调用 OpenAI 兼容 `/chat/completions`，附加 `max_tokens=384000`，使用所选思考强度，等待上限 900 秒；超时返回 504，上游非 2xx 返回 502。`/api/chat` 的请求体上限放宽到 48 MB（其他 POST 仍为 6 MB）。
+- 客户端 `HistoryWindow` 底部输入框支持回车发送与 Ctrl+V 直接发送（文字、截图、常见文本文件）；图片经 `EncodeImage` 缩放到最长边 1280 并以 JPEG 质量 85 上传。聊天记录存于 `HistoryStore` 的 `<hash>.chat.bin`（DPAPI 加密，与答题历史的 scope 一致），`AnswerHistory` 维护聊天与答题记录合并的 `Timeline`，并在本地按相同 100 万 token 预算与 20 MB 体积上限裁剪。会话扩展开关与当前模型/思考强度复用主窗口选择。
+
 ## 查询入参和答案比较
 
 可向 `POST /api/resolve` 发送 `{"bank":1,"question":{"type":"stem","stem":"中国的首都"}}`。省略 type 或使用无选项的 single、multi 也支持片段查询。查询片段未命中时返回 422，不直接将片段发给模型或保存为新题。图片请求若识图结果不完整、无有效题干或仅有的题干片段未命中题库，统一返回 422 且 detail 为“截图内未包含题目”，桌面端据此在悬浮窗提示并继续监测；文字片段未命中仍返回“未匹配到题库，请补充题干或完整选项”。完整题目未命中仍可按原流程解题和入库。
 
 响应继续提供 question、answers、source 和 explanation，命中时是题库内容。若 options_from_bank 为 true，返回的选项为题库顺序。配置模型后，服务端只发送完整题面供 AI 复核。成功时增加 ai_answers、ai_explanation 和 answers_match。复核不会写入或纠正题库。选择题先按选项原文映射到页面顺序，判断题统一真值，填空按空位逐项比对，简答仅忽略排版与句末标点的部分差异。没有有效的复核结果时不返回这些 AI 字段。
+
+v0.2.6 起桌面端在答题历史窗口提供 `/api/chat` 对话，并通过主窗口单独的 20 分钟超时客户端发送，避免长回复受 195 秒解题超时影响。客户端聊天请求包含当前模型、思考强度与完整消息上下文（含图片 data URL）。
 
 桌面端请求包含 `progressive: true`。命中并启用复核时，服务端以 `application/x-ndjson` 发送两行 JSON，首行有 `review_pending: true`，第二行包含最终结果。复核失败时保留题库答案，权限失效时返回 detail。其余情况和旧客户端继续使用单个 JSON 响应。桌面端同时兼容两种响应。v0.2.0 起桌面端可附加可选 `model` 字段，服务端按该模型创建或复用该模型对应的解题任务。v0.2.1 起可再附加可选 `effort` 字段（low、high、max，默认 low），服务端将该值作为 `reasoning_effort` 传给 OpenAI 兼容接口，并按“模型 + 思考强度”隔离解题任务；桌面端登录后读取 `efforts` 与 `default_effort`，在本机保存上次选择。
 

@@ -1,46 +1,67 @@
 using System;
+using System.Collections.Generic;
 using System.Collections.Specialized;
+using System.Globalization;
+using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
 using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 
 namespace Desk;
 
 public partial class HistoryWindow : Window
 {
+    static readonly HashSet<string> ImageExtensions = new(StringComparer.OrdinalIgnoreCase)
+        { ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff" };
+    static readonly HashSet<string> TextExtensions = new(StringComparer.OrdinalIgnoreCase)
+        { ".txt", ".md", ".json", ".csv", ".log", ".xml", ".html", ".htm", ".cs", ".py", ".js", ".ts", ".yaml", ".yml" };
+    const int MaxChars = 900_000;
+
     readonly AnswerHistory history;
     readonly Func<HistoryEntry, bool, CancellationToken, Task<string>> revise;
-    CancellationTokenSource actions = new();
+    readonly Func<IReadOnlyList<ChatMessage>, CancellationToken, Task<ChatReply>> sendChat;
+    readonly CancellationTokenSource actions = new();
+    CancellationTokenSource chatCancel = new();
+    CancellationToken chatToken;
+    bool chatting, closed;
     ScrollViewer? viewer;
     bool followLatest = true;
 
     internal HistoryWindow(AnswerHistory history, HistoryStore? store,
-        Func<HistoryEntry, bool, CancellationToken, Task<string>> revise)
+        Func<HistoryEntry, bool, CancellationToken, Task<string>> revise,
+        Func<IReadOnlyList<ChatMessage>, CancellationToken, Task<ChatReply>> chat)
     {
         this.history = history;
         this.revise = revise;
+        this.sendChat = chat;
         InitializeComponent();
         Height = Math.Min(Height, SystemParameters.WorkArea.Height);
         DataContext = history;
         if (store != null)
             StoreWarning.SetBinding(TextBlock.TextProperty, new Binding(nameof(HistoryStore.Warning)) { Source = store });
-        history.Items.CollectionChanged += ItemsChanged;
+        history.Timeline.CollectionChanged += ItemsChanged;
         UpdateEmptyState();
-        Loaded += (_, _) => FollowLatest();
+        Loaded += (_, _) => { FollowLatest(); ChatInput.Focus(); };
         Closed += (_, _) =>
         {
-            history.Items.CollectionChanged -= ItemsChanged;
+            closed = true;
+            history.Timeline.CollectionChanged -= ItemsChanged;
             actions.Cancel();
             actions.Dispose();
+            chatCancel.Cancel();
+            chatCancel.Dispose();
         };
     }
 
     void UpdateEmptyState()
     {
-        bool empty = history.Items.Count == 0;
+        bool empty = history.Timeline.Count == 0;
         EmptyState.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
         ClearButton.IsEnabled = !empty;
         if (empty) { followLatest = true; Latest.Visibility = Visibility.Collapsed; }
@@ -66,7 +87,7 @@ public partial class HistoryWindow : Window
         // pull readers back to the bottom when they scroll to older answers.
         if (scroll.ScrollableHeight - scroll.VerticalOffset <= 12)
             followLatest = true;
-        else if (e.VerticalChange < 0)
+        else if (e.VerticalChange < 0 && !chatting)
             followLatest = false;
         else if (followLatest && (e.ExtentHeightChange != 0 || e.ViewportHeightChange != 0))
             scroll.ScrollToEnd();
@@ -83,13 +104,180 @@ public partial class HistoryWindow : Window
 
     void ClearHistory(object sender, RoutedEventArgs e)
     {
-        if (MessageBox.Show(this, "要清空当前账号在这台电脑上的答题历史吗？共享题库不受影响。",
+        if (MessageBox.Show(this, "要清空当前账号在这台电脑上的答题历史和聊天记录吗？共享题库不受影响。",
             "清空答题历史", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel)
             != MessageBoxResult.OK) return;
         actions.Cancel();
         actions.Dispose();
-        actions = new();
+        chatCancel.Cancel();
+        chatCancel.Dispose();
+        chatCancel = new();
+        chatToken = default;
+        chatting = false;
+        ChatInput.IsEnabled = SendChatButton.IsEnabled = true;
+        ChatStatus.Text = "";
         history.Clear();
+    }
+
+    // ---------- chat ----------
+
+    void ChatKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.V && Keyboard.Modifiers == ModifierKeys.Control)
+        {
+            e.Handled = true;
+            _ = PasteAndSendAsync();
+        }
+        else if (e.Key == Key.Enter && (Keyboard.Modifiers & ModifierKeys.Shift) == 0)
+        {
+            e.Handled = true;
+            _ = SendTypedAsync();
+        }
+    }
+
+    async void SendChatClick(object sender, RoutedEventArgs e) => await SendTypedAsync();
+
+    internal async Task SendTypedAsync()
+    {
+        if (chatting) { ChatStatus.Text = "请等待上一条回复。"; return; }
+        string text = ChatInput.Text.Trim();
+        if (text.Length == 0)
+        {
+            ChatStatus.Text = "请输入内容，或按 Ctrl+V 粘贴并发送。";
+            return;
+        }
+        if (text.Length > MaxChars)
+        {
+            ChatStatus.Text = "单条消息过长，请精简或拆分为多条。";
+            return;
+        }
+        ChatInput.Clear();
+        await SendAsync(text, Array.Empty<string>());
+    }
+
+    // A Ctrl+V inside the input sends immediately without a confirmation step.
+    internal async Task PasteAndSendAsync()
+    {
+        if (chatting) { ChatStatus.Text = "请等待上一条回复。"; return; }
+        string text = "";
+        var images = new List<string>();
+        var textParts = new List<string>();
+        string problem = "";
+        try
+        {
+            if (Clipboard.ContainsFileDropList())
+            {
+                var files = Clipboard.GetFileDropList();
+                foreach (string? path in files)
+                {
+                    if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) continue;
+                    string ext = Path.GetExtension(path);
+                    if (ImageExtensions.Contains(ext))
+                    {
+                        if (images.Count >= 4) { problem = "每条消息最多发送 4 张图片。"; continue; }
+                        var info = new FileInfo(path);
+                        if (info.Length > 24 * 1024 * 1024) { problem = "图片文件过大：" + Path.GetFileName(path); continue; }
+                        try
+                        {
+                            using var stream = File.OpenRead(path);
+                            var frame = BitmapDecoder.Create(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad).Frames[0];
+                            images.Add(EncodeImage(frame));
+                        }
+                        catch (Exception) { problem = "无法读取图片：" + Path.GetFileName(path); }
+                    }
+                    else if (TextExtensions.Contains(ext))
+                    {
+                        var info = new FileInfo(path);
+                        if (info.Length > 4 * 1024 * 1024) { problem = "文本文件过大：" + Path.GetFileName(path); continue; }
+                        textParts.Add("【" + Path.GetFileName(path) + "】\n" + File.ReadAllText(path));
+                    }
+                    else
+                    {
+                        problem = "仅支持粘贴图片或文本文件：" + Path.GetFileName(path);
+                    }
+                }
+            }
+            if (textParts.Count == 0 && images.Count == 0)
+            {
+                if (Clipboard.ContainsImage() && Clipboard.GetImage() is { } bitmap)
+                    images.Add(EncodeImage(bitmap));
+                else if (Clipboard.ContainsText())
+                    text = Clipboard.GetText();
+            }
+            else if (textParts.Count > 0)
+            {
+                text = string.Join("\n\n", textParts);
+            }
+        }
+        catch (Exception ex)
+        {
+            ChatStatus.Text = "读取剪贴板失败：" + ex.Message;
+            return;
+        }
+        if (text.Length > MaxChars)
+        {
+            problem = "粘贴的内容超过 " + MaxChars + " 字，请精简后重试。";
+            text = "";
+        }
+        if (text.Trim().Length == 0 && images.Count == 0)
+        {
+            ChatStatus.Text = problem.Length > 0 ? problem : "剪贴板里没有可发送的文字、截图或文件。";
+            return;
+        }
+        await SendAsync(text.Trim(), images.ToArray());
+    }
+
+    static string EncodeImage(BitmapSource source)
+    {
+        const int MaxEdge = 1280;
+        double scale = Math.Min(1.0, (double)MaxEdge / Math.Max(source.PixelWidth, source.PixelHeight));
+        BitmapSource image = source;
+        if (scale < 1)
+            image = new TransformedBitmap(source, new ScaleTransform(scale, scale));
+        if (image.Format != PixelFormats.Bgr24)
+            image = new FormatConvertedBitmap(image, PixelFormats.Bgr24, null, 0);
+        var encoder = new JpegBitmapEncoder { QualityLevel = 85 };
+        encoder.Frames.Add(BitmapFrame.Create(image));
+        using var buffer = new MemoryStream();
+        encoder.Save(buffer);
+        return "data:image/jpeg;base64," + Convert.ToBase64String(buffer.ToArray());
+    }
+
+    async Task SendAsync(string text, string[] images)
+    {
+        if (chatting) return;
+        var token = chatCancel.Token;
+        chatToken = token;
+        chatting = true;
+        ChatInput.IsEnabled = SendChatButton.IsEnabled = false;
+        ChatStatus.Text = "AI 正在思考…";
+        history.AddChat(true, text, images);
+        try
+        {
+            var reply = await sendChat(history.ChatMessages(), token);
+            if (token.IsCancellationRequested || closed) return;
+            history.AddChat(false, reply.Content, Array.Empty<string>());
+            ChatStatus.Text = reply.Truncated > 0
+                ? $"已按 {reply.ContextLimit:N0} token 上限省略最早的 {reply.Truncated} 条上下文（当前约 {reply.ContextTokens:N0} token）"
+                : "";
+        }
+        catch (OperationCanceledException)
+        {
+            if (!closed) ChatStatus.Text = token.IsCancellationRequested ? "" : "AI 回复超时，请重试。";
+        }
+        catch (Exception ex)
+        {
+            if (!closed) ChatStatus.Text = "发送失败：" + ex.Message;
+        }
+        finally
+        {
+            if (chatToken == token && !closed)
+            {
+                chatting = false;
+                ChatInput.IsEnabled = SendChatButton.IsEnabled = true;
+                ChatInput.Focus();
+            }
+        }
     }
 
     async void Shorten(object sender, RoutedEventArgs e) => await RunAction(sender, true);
@@ -113,4 +301,46 @@ public partial class HistoryWindow : Window
         catch (Exception ex) { notice = "未更新答案：" + ex.Message; }
         finally { entry.ActionState(false, notice); }
     }
+}
+
+public sealed class TimelineTemplateSelector : DataTemplateSelector
+{
+    public DataTemplate Turn { get; set; } = null!;
+    public DataTemplate Chat { get; set; } = null!;
+    public override DataTemplate SelectTemplate(object item, DependencyObject container) =>
+        item is ChatEntry ? Chat : Turn;
+}
+
+// Convert a compressed image data URL into a frozen thumbnail for chat bubbles.
+public sealed class DataUriImageConverter : IValueConverter
+{
+    static readonly Dictionary<string, BitmapImage> Cache = new();
+
+    public object? Convert(object value, Type targetType, object parameter, CultureInfo culture)
+    {
+        if (value is not string uri || !uri.StartsWith("data:image/", StringComparison.Ordinal)) return null;
+        lock (Cache)
+        {
+            if (Cache.TryGetValue(uri, out var cached)) return cached;
+            try
+            {
+                int comma = uri.IndexOf(',');
+                if (comma < 0) return null;
+                var bytes = System.Convert.FromBase64String(uri[(comma + 1)..]);
+                var image = new BitmapImage();
+                image.BeginInit();
+                image.CacheOption = BitmapCacheOption.OnLoad;
+                image.StreamSource = new MemoryStream(bytes);
+                image.EndInit();
+                image.Freeze();
+                if (Cache.Count >= 120) Cache.Clear();
+                Cache[uri] = image;
+                return image;
+            }
+            catch { return null; }
+        }
+    }
+
+    public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) =>
+        Binding.DoNothing;
 }

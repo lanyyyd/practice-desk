@@ -996,3 +996,166 @@ def test_short_history_validates_access_and_input(client, monkeypatch):
     r = client.post(url, json=data)
     assert r.status_code == 403 and "不再有权查看" not in r.text
     assert client.post(url, json=data).status_code == 403
+
+
+def test_provider_chat_payload_and_image(monkeypatch):
+    monkeypatch.setattr(model, "check_url", lambda u: None)
+    seen = []
+
+    async def post(self, url, json, headers):
+        seen.append((url, json, headers))
+        return httpx.Response(
+            200,
+            request=httpx.Request("POST", url),
+            json={
+                "choices": [
+                    {"message": {"content": [{"type": "text", "text": "你好"}]}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 2},
+            },
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    cfg = dict(
+        app.DEFAULT,
+        base="https://example.com/v1",
+        key="test",
+        model="demo",
+        effort="high",
+        vision=True,
+    )
+    png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    text, usage, finish = asyncio.run(
+        model.chat(
+            cfg,
+            [
+                {"role": "assistant", "text": "上一条", "images": []},
+                {"role": "user", "text": "看这张图", "images": [png]},
+            ],
+        )
+    )
+    assert text == "你好" and usage["prompt_tokens"] == 9 and finish == "stop"
+    url, body, headers = seen[0]
+    assert url == "https://example.com/v1/chat/completions"
+    assert body["max_tokens"] == 384000
+    assert body["reasoning_effort"] == "high"
+    assert headers["Authorization"] == "Bearer test"
+    assert body["messages"][0] == {"role": "assistant", "content": "上一条"}
+    assert body["messages"][1]["content"][0] == {"type": "text", "text": "看这张图"}
+    assert body["messages"][1]["content"][1]["image_url"]["url"] == png
+
+
+def test_chat_validation_context_and_provider_selection(client, monkeypatch):
+    monkeypatch.setitem(app.config, "key", "sk-test")
+    monkeypatch.setitem(app.config, "model", "model-a")
+    monkeypatch.setitem(app.config, "models", ["model-a", "model-b"])
+    monkeypatch.setitem(app.config, "vision", True)
+    seen = []
+
+    async def fake_chat(cfg, messages):
+        seen.append((cfg, messages))
+        return "模型回复", {"prompt_tokens": 12}, "stop"
+
+    monkeypatch.setattr(model, "chat", fake_chat)
+    r = client.post(
+        "/api/chat",
+        json={
+            "messages": [
+                {"role": "user", "text": "第一问", "images": []},
+                {"role": "assistant", "text": "第一答", "images": []},
+                {"role": "user", "text": "第二问", "images": []},
+            ],
+            "model": "model-b",
+            "effort": "max",
+        },
+    )
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["content"] == "模型回复"
+    assert data["role"] == "assistant" and data["model"] == "model-b"
+    assert data["effort"] == "max" and data["truncated"] == 0
+    assert data["context_limit"] == 1000000 and data["max_output"] == 384000
+    cfg, messages = seen[0]
+    assert cfg["model"] == "model-b" and cfg["effort"] == "max"
+    assert [m["text"] for m in messages] == ["第一问", "第一答", "第二问"]
+
+    bad = dict(messages=[{"role": "assistant", "text": "只有回答", "images": []}])
+    assert client.post("/api/chat", json=bad).status_code == 422
+    empty = dict(messages=[{"role": "user", "text": "  ", "images": []}])
+    assert client.post("/api/chat", json=empty).status_code == 422
+    assert (
+        client.post(
+            "/api/chat",
+            json=dict(text=None, messages=[{"role": "user", "text": "你好", "images": []}], effort="medium"),
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/chat",
+            json={
+                "messages": [{"role": "user", "text": "你好", "images": []}],
+                "model": "unknown",
+            },
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/chat",
+            headers={"Authorization": "Bearer invalid"},
+            json={"messages": [{"role": "user", "text": "你好", "images": []}]},
+        ).status_code
+        == 401
+    )
+
+    # Images require the vision switch and are validated/re-encoded as data URLs.
+    png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    client.post(
+        "/api/chat",
+        json={"messages": [{"role": "user", "text": "", "images": [png]}]},
+    )
+    assert seen[-1][1][-1]["images"] == [png]
+    monkeypatch.setitem(app.config, "vision", False)
+    assert (
+        client.post(
+            "/api/chat",
+            json={"messages": [{"role": "user", "text": "", "images": [png]}]},
+        ).status_code
+        == 403
+    )
+    monkeypatch.setitem(app.config, "vision", True)
+    assert (
+        client.post(
+            "/api/chat",
+            json={
+                "messages": [
+                    {"role": "user", "text": "坏图", "images": ["data:text/plain;base64,aGk="]}
+                ]
+            },
+        ).status_code
+        == 422
+    )
+
+    # Older messages beyond the context limit are dropped, keeping the newest.
+    monkeypatch.setattr(model, "CHAT_CONTEXT", 60)
+    long_messages = [
+        {"role": "user" if i % 2 == 0 else "assistant", "text": "字" * 60, "images": []}
+        for i in range(4)
+    ]
+    long_messages.append({"role": "user", "text": "最后的问题", "images": []})
+    r = client.post("/api/chat", json={"messages": long_messages})
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["truncated"] == 4
+    cfg, messages = seen[-1]
+    assert messages == [{"role": "user", "text": "最后的问题", "images": []}]
+    assert data["context_tokens"] == len("最后的问题")
+    # Missing model configuration is a 503, not a provider call.
+    monkeypatch.setitem(app.config, "key", "")
+    assert (
+        client.post(
+            "/api/chat", json={"messages": [{"role": "user", "text": "你好", "images": []}]}
+        ).status_code
+        == 503
+    )

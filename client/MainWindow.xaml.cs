@@ -42,6 +42,7 @@ public partial class MainWindow : Window
     Drawing.Bitmap? cleanFrame;
     readonly Lazy<LocalOcr> ocr = new(() => new LocalOcr());
     HttpClient http = new(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(195) };
+    HttpClient? chatHttp;
     Result? current;
     Drawing.Rectangle area;
     ScreenApi.Bounds bounds;
@@ -276,7 +277,7 @@ public partial class MainWindow : Window
             (timer.IsEnabled || manualRunning) && !area.IsEmpty ? Forms.Screen.FromRectangle(area) :
             Forms.Screen.FromHandle(new WindowInteropHelper(this).Handle));
         popup.Closing += (_, e) => { if (!finishing) { e.Cancel = true; popup.Hide(); } };
-        Closed += (_, _) => { finishing = true; Stop(); EndHistory(); popup.Close(); http.Dispose(); };
+        Closed += (_, _) => { finishing = true; Stop(); EndHistory(); popup.Close(); chatHttp?.Dispose(); http.Dispose(); };
         SourceInitialized += (_, _) =>
         {
             source = HwndSource.FromHwnd(new WindowInteropHelper(this).Handle);
@@ -329,11 +330,17 @@ public partial class MainWindow : Window
         {
             var root = new Uri(Address.Text.Trim().TrimEnd('/') + "/");
             if (root.Scheme != "https" && !(root.Scheme == "http" && root.IsLoopback)) throw new Exception("远程地址必须使用 HTTPS");
+            chatHttp?.Dispose(); chatHttp = null;
             http.Dispose(); http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { BaseAddress = root, Timeout = TimeSpan.FromSeconds(195) };
             Status.Text = "连接服务器…";
             string account = Username.Text.Trim();
             var d = await Request<JsonElement>(http, "api/login", new { name = account, password = Password.Password });
-            Password.Clear(); http.DefaultRequestHeaders.Authorization = new("Bearer", d.GetProperty("token").GetString());
+            Password.Clear();
+            var loginToken = d.GetProperty("token").GetString();
+            http.DefaultRequestHeaders.Authorization = new("Bearer", loginToken);
+            // Chat replies may be long; allow up to 20 minutes for /api/chat only.
+            chatHttp = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { BaseAddress = root, Timeout = TimeSpan.FromMinutes(20) };
+            chatHttp.DefaultRequestHeaders.Authorization = new("Bearer", loginToken);
             var banks = await Request<BankItem[]>(http, "api/banks");
             await LoadModelsAsync();
             Bank.ItemsSource = banks; Bank.SelectedIndex = banks.Length > 0 ? 0 : -1;
@@ -466,6 +473,7 @@ public partial class MainWindow : Window
         Stop(); EndHistory(); target = IntPtr.Zero; area = Drawing.Rectangle.Empty; Manual.Clear();
         Model.Items.Clear(); Model.Items.Add("服务端未配置可切换模型"); Model.IsEnabled = false;
         Effort.IsEnabled = false;
+        chatHttp?.Dispose(); chatHttp = null;
         var old = http; Session.Visibility = Exit.Visibility = HistoryButton.Visibility = Visibility.Collapsed; LoginPanel.Visibility = Visibility.Visible;
         Status.Text = "已退出。"; try { await old.PostAsync("api/logout", AnswerFeed.Json(new { })); } catch { } finally { old.Dispose(); }
     }
@@ -477,7 +485,7 @@ public partial class MainWindow : Window
             historyWindow.Activate();
             return;
         }
-        historyWindow = new HistoryWindow(history, historyStore, ReviseShort) { Owner = this };
+        historyWindow = new HistoryWindow(history, historyStore, ReviseShort, ChatWithAi) { Owner = this };
         // A manual-mode overlay may otherwise cover the answer and buttons.
         historyWindow.Activated += (_, _) => popup.Topmost = false;
         historyWindow.Deactivated += (_, _) => { if (!finishing) popup.Topmost = true; };
@@ -492,6 +500,9 @@ public partial class MainWindow : Window
         historyStore = null;
         history = new AnswerHistory();
     }
+
+    Task<ChatReply> ChatWithAi(IReadOnlyList<ChatMessage> messages, CancellationToken token) =>
+        AnswerFeed.Chat(chatHttp ?? http, messages, SelectedModel(), SelectedEffort(), token);
 
     async Task<string> ReviseShort(HistoryEntry entry, bool shorten, CancellationToken token)
     {

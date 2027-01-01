@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 
 namespace Desk;
@@ -38,7 +39,8 @@ public partial class MainWindow
         var folder = Directory.CreateTempSubdirectory("PracticeDeskSmoke");
         var uri = new Uri("http://localhost/");
         var original = http;
-        using var mock = new HttpClient(new ShortHistoryHandler()) { BaseAddress = uri };
+        var handler = new ShortHistoryHandler();
+        using var mock = new HttpClient(handler) { BaseAddress = uri };
         try
         {
             http = mock;
@@ -72,10 +74,40 @@ public partial class MainWindow
             AutoCopyShort.IsChecked = false;
             CheckAndClick("RefreshButton", "重答正文");
             if (Clipboard.GetText() != "1. 要点") throw new InvalidOperationException("Copy preference ignored");
+            if (window.Width > 360 || window.Height > 420)
+                throw new InvalidOperationException("History window was not compact");
+            // Send typed text, then paste text and an image through the window.
+            window.ChatInput.Text = "第一问";
+            var typed = window.SendTypedAsync();
+            WaitFor(() => typed.IsCompleted);
+            typed.GetAwaiter().GetResult();
+            if (history.Chats.Count != 2 || !history.Chats[0].IsUser || history.Chats[0].Text != "第一问" ||
+                history.Chats[1].IsUser || history.Chats[1].Text != "回复：第一问" ||
+                handler.LastChatMessages != 1 || handler.LastChatImages != 0)
+                throw new InvalidOperationException("Typed chat message failed");
+            Clipboard.SetText("剪贴板提问");
+            var pasted = window.PasteAndSendAsync();
+            WaitFor(() => pasted.IsCompleted);
+            pasted.GetAwaiter().GetResult();
+            if (history.Chats.Count != 4 || history.Chats[2].Text != "剪贴板提问" ||
+                history.Chats[3].Text != "回复：剪贴板提问" || handler.LastChatMessages != 3)
+                throw new InvalidOperationException("Pasted text did not send with context");
+            var image = BitmapSource.Create(4, 4, 96, 96, PixelFormats.Bgr32, null, new byte[64], 16);
+            Clipboard.SetImage(image);
+            var pastedImage = window.PasteAndSendAsync();
+            WaitFor(() => pastedImage.IsCompleted);
+            pastedImage.GetAwaiter().GetResult();
+            if (history.Chats.Count != 6 || history.Chats[4].Images.Length != 1 ||
+                !history.Chats[4].Images[0].StartsWith("data:image/jpeg;base64,") ||
+                history.Chats[5].Text != "已收到图片" || handler.LastChatImages != 1)
+                throw new InvalidOperationException("Pasted image did not upload");
             EndHistory();
             var restored = new HistoryStore(uri, "tester", folder.FullName);
             if (restored.History.Items.Count != 1 || restored.History.Items[0].AiText != "重答正文" ||
-                new HistoryStore(uri, "other", folder.FullName).History.Items.Count != 0)
+                restored.History.Chats.Count != 6 || restored.History.Chats[0].Text != "第一问" ||
+                restored.History.Chats[4].Images.Length != 1 ||
+                new HistoryStore(uri, "other", folder.FullName).History.Items.Count != 0 ||
+                new HistoryStore(uri, "other", folder.FullName).History.Chats.Count != 0)
                 throw new InvalidOperationException("Encrypted history did not round-trip or leaked across accounts");
             restored.History.Clear();
             restored.Flush();
@@ -91,10 +123,27 @@ public partial class MainWindow
 
     sealed class ShortHistoryHandler : HttpMessageHandler
     {
+        public int LastChatMessages, LastChatImages;
+
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
             using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
             var data = body.RootElement;
+            if (request.RequestUri!.AbsolutePath == "/api/chat")
+            {
+                var messages = data.GetProperty("messages");
+                LastChatMessages = messages.GetArrayLength();
+                var last = messages[LastChatMessages - 1];
+                LastChatImages = last.TryGetProperty("images", out var images) ? images.GetArrayLength() : 0;
+                string chatText = last.GetProperty("text").GetString() ?? "";
+                string reply = LastChatImages > 0 ? "已收到图片" : "回复：" + chatText;
+                var payload = JsonSerializer.Serialize(new
+                {
+                    role = "assistant", content = reply, truncated = 0,
+                    context_tokens = 10, context_limit = 1000000, max_output = 384000
+                });
+                return new HttpResponseMessage { Content = new StringContent(payload, Encoding.UTF8, "application/json") };
+            }
             var question = data.GetProperty("question").Deserialize<Question>()!;
             if (request.RequestUri!.AbsolutePath == "/api/resolve")
             {

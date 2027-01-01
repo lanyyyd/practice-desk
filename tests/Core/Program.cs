@@ -259,6 +259,50 @@ using (var editClient = new HttpClient(new ReviseHandler()) { BaseAddress = new 
 }
 Console.WriteLine("Short answer actions send only the selected question, answer and model preferences");
 
+// Chat history keeps context, merges with answer entries and trims by tokens and count.
+var chatHistory = new AnswerHistory();
+var chatUser = chatHistory.AddChat(true, "你好", []);
+chatHistory.AddChat(false, "回复", []);
+Check(chatHistory.Chats.Count == 2 && chatHistory.Timeline.Count == 2 && chatHistory.Timeline[0] == chatUser);
+Check(chatHistory.ChatMessages().Count == 2 && chatHistory.ChatMessages()[0].Role == "user" &&
+      chatHistory.ChatMessages()[1].Role == "assistant" && chatHistory.ChatMessages()[1].Text == "回复");
+Check(AnswerHistory.EstimateTokens("abcd") == 1 && AnswerHistory.EstimateTokens("你好") == 2);
+var capped = new AnswerHistory();
+for (int i = 0; i < AnswerHistory.ChatLimit + 5; i++) capped.AddChat(true, "m" + i, []);
+Check(capped.Chats.Count == AnswerHistory.ChatLimit && capped.Chats[0].Text == "m5" &&
+      capped.Timeline.Count == AnswerHistory.ChatLimit);
+var tokenCapped = new AnswerHistory();
+for (int i = 0; i < 4; i++) tokenCapped.AddChat(i % 2 == 0, new string('字', 300_000), []);
+Check(tokenCapped.Chats.Count == 3 && tokenCapped.ChatMessages().Count == 3);
+using (var chatClient = new HttpClient(new ChatHandler()) { BaseAddress = new Uri("http://localhost/") })
+{
+    var chatReply = AnswerFeed.Chat(chatClient, [new ChatMessage("user", "你好", [])], "model-b", "high", default)
+        .GetAwaiter().GetResult();
+    Check(chatReply.Content == "对话结果" && chatReply.ContextLimit == 1000000 && chatReply.MaxOutput == 384000 &&
+          chatReply.Truncated == 0 && chatReply.ContextTokens == 12);
+}
+Console.WriteLine("Chat context, merging, limits and request payload OK");
+
+sealed class ChatHandler : HttpMessageHandler
+{
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+    {
+        if (request.RequestUri!.AbsolutePath != "/api/chat") throw new InvalidDataException("Incorrect chat path");
+        using var doc = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+        var data = doc.RootElement;
+        var message = data.GetProperty("messages")[0];
+        if (message.GetProperty("role").GetString() != "user" || message.GetProperty("text").GetString() != "你好" ||
+            data.GetProperty("model").GetString() != "model-b" || data.GetProperty("effort").GetString() != "high")
+            throw new InvalidDataException("Incorrect chat payload");
+        return new HttpResponseMessage
+        {
+            Content = new StringContent(
+                "{\"role\":\"assistant\",\"content\":\"对话结果\",\"truncated\":0,\"context_tokens\":12,\"context_limit\":1000000,\"max_output\":384000}",
+                System.Text.Encoding.UTF8, "application/json")
+        };
+    }
+}
+
 sealed class ReviseHandler : HttpMessageHandler
 {
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)

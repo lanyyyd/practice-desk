@@ -3,6 +3,7 @@ using System.Threading.Tasks;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -18,6 +19,9 @@ public sealed class ApiException : Exception
     public int Status { get; }
     public ApiException(string message, int status) : base(message) { Status = status; }
 }
+
+public sealed record ChatMessage(string Role, string Text, string[] Images);
+public sealed record ChatReply(string Content, int Truncated, int ContextTokens, int ContextLimit, int MaxOutput);
 
 internal static class AnswerFeed
 {
@@ -137,6 +141,38 @@ internal static class AnswerFeed
             result.AiAnswers is not [var answer] || string.IsNullOrWhiteSpace(answer))
             throw new InvalidDataException("AI 没有返回有效的简答题答案");
         return result;
+    }
+
+    public static async Task<ChatReply> Chat(HttpClient http, IReadOnlyList<ChatMessage> messages,
+        string? model, string? effort, CancellationToken token)
+    {
+        var body = new Dictionary<string, object?>
+        {
+            ["messages"] = messages.Select(m => new Dictionary<string, object?>
+            {
+                ["role"] = m.Role,
+                ["text"] = m.Text,
+                ["images"] = m.Images,
+            }).ToArray(),
+        };
+        if (!string.IsNullOrWhiteSpace(model)) body["model"] = model;
+        if (!string.IsNullOrWhiteSpace(effort)) body["effort"] = effort;
+        using var content = Json(body);
+        using var response = await http.PostAsync("api/chat", content, token);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+            throw new InvalidOperationException("请先更新练习桌服务端以使用 AI 对话。");
+        await CheckResponse(response, token);
+        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
+        var root = doc.RootElement;
+        string contentText = root.TryGetProperty("content", out var reply) && reply.ValueKind == JsonValueKind.String
+            ? reply.GetString() ?? "" : "";
+        if (string.IsNullOrWhiteSpace(contentText))
+            throw new InvalidDataException("AI 没有返回有效回复");
+        int Number(string name, int fallback) =>
+            root.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number &&
+            value.TryGetInt32(out var number) ? number : fallback;
+        return new ChatReply(contentText, Number("truncated", 0), Number("context_tokens", 0),
+            Number("context_limit", 1000000), Number("max_output", 384000));
     }
 
     static Result Decode(string value)

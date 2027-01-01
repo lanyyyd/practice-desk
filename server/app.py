@@ -178,7 +178,8 @@ api = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
 async def limits(req, call_next):
     if req.method == "POST":
         n = req.headers.get("content-length", "")
-        if not n.isdecimal() or len(n) > 8 or int(n) > 6000000:
+        limit = 48000000 if req.url.path == "/api/chat" else 6000000
+        if not n.isdecimal() or len(n) > 8 or int(n) > limit:
             return JSONResponse({"detail": "请求过大"}, status_code=413)
     r = await call_next(req)
     r.headers["Cache-Control"] = "no-store"
@@ -475,6 +476,70 @@ async def short_answer(d: ShortAction, u=Depends(user)):
     if not enabled(d.bank):
         raise HTTPException(403, "题库已停用")
     return dict(question=q, source="AI", **result)
+
+
+class ChatMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    text: str = Field("", max_length=900000)
+    images: list[Annotated[str, Field(max_length=6000000)]] = Field(
+        default_factory=list, max_length=4
+    )
+
+
+class ChatRequest(BaseModel):
+    messages: list[ChatMessage] = Field(min_length=1, max_length=500)
+    model: str | None = Field(None, max_length=200)
+    effort: str | None = Field(None, max_length=20)
+
+
+@api.post("/api/chat")
+async def chat(d: ChatRequest, u=Depends(user)):
+    start = time.monotonic()
+    messages = [m.model_dump() for m in d.messages]
+    if messages[-1]["role"] != "user":
+        raise HTTPException(422, "最后一条消息须为用户消息")
+    if any(not (m["text"].strip() or m["images"]) for m in messages):
+        raise HTTPException(422, "消息不能为空")
+    chosen = (d.model or "").strip()
+    if config["key"] and chosen and chosen not in allowed_models():
+        raise HTTPException(422, "所选模型不可用，请刷新模型列表")
+    effort = (d.effort or "").strip().lower() or model.DEFAULT_EFFORT
+    if effort not in model.EFFORTS:
+        raise HTTPException(422, "思考强度不可用，仅支持 low、high、max")
+    cfg = config | {"model": chosen or config["model"], "effort": effort}
+    if not cfg["key"] or not cfg["model"]:
+        raise HTTPException(503, "请管理员先配置 AI 模型")
+    kept, truncated, context_tokens = model.trim_chat(messages)
+    if any(m["images"] for m in kept) and not config.get("vision"):
+        raise HTTPException(403, "管理员未启用图片识别")
+    for m in kept:
+        if m["images"]:
+            m["images"] = await asyncio.to_thread(
+                lambda items: [model.check_chat_image(x) for x in items], m["images"]
+            )
+    async with gate:
+        await user("Bearer " + u["token"])
+        try:
+            text, usage, finish = await model.chat(cfg, kept)
+        except HTTPException:
+            event(u["name"], 0, "对话失败")
+            raise
+    if not text:
+        raise HTTPException(502, "AI 未返回有效回复，请重试")
+    await user("Bearer " + u["token"])
+    event(u["name"], 0, "对话", (time.monotonic() - start) * 1000)
+    return dict(
+        role="assistant",
+        content=text,
+        model=cfg["model"],
+        effort=effort,
+        truncated=truncated,
+        context_tokens=context_tokens,
+        context_limit=model.CHAT_CONTEXT,
+        max_output=model.CHAT_OUTPUT,
+        usage=usage,
+        finish_reason=finish,
+    )
 
 
 class Query(ModelRequest):

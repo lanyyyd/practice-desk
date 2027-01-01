@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
 using System.ComponentModel;
 using System.Linq;
 
@@ -15,9 +16,35 @@ internal sealed record HistoryTurn(DateTimeOffset SentAt, BankItem Bank, Questio
 internal sealed record EditedAnswer(string Text, string Explanation, bool Shortened,
     string? Model, string? Effort);
 
+// A chat message sent to or received from the configured model. Images are
+// compressed data URLs (PNG/JPEG); the encrypted local record keeps them so
+// later turns can include the same attachments in the conversation context.
+internal sealed record ChatTurn(DateTimeOffset Time, bool IsUser, string Text, string[] Images);
+
+internal sealed class ChatEntry
+{
+    public DateTimeOffset Time { get; }
+    public bool IsUser { get; }
+    public bool IsAssistant => !IsUser;
+    public string Text { get; }
+    public string[] Images { get; }
+    public string Header => Time.LocalDateTime.ToString("MM/dd HH:mm");
+    public bool ShowText => !string.IsNullOrWhiteSpace(Text);
+    public bool HasImages => Images.Length > 0;
+
+    public ChatEntry(DateTimeOffset time, bool isUser, string text, string[] images)
+    {
+        Time = time;
+        IsUser = isUser;
+        Text = text;
+        Images = images;
+    }
+}
+
 internal sealed class HistoryEntry(HistoryTurn turn) : INotifyPropertyChanged
 {
     public HistoryTurn Turn { get; private set; } = turn;
+    public DateTimeOffset Time => Turn.SentAt;
     Result? Reply => Turn.Reply;
     public event PropertyChangedEventHandler? PropertyChanged;
     public string Notice { get; private set; } = "";
@@ -99,17 +126,77 @@ internal sealed class HistoryEntry(HistoryTurn turn) : INotifyPropertyChanged
 internal sealed class AnswerHistory
 {
     public const int Limit = 100;
+    public const int ChatLimit = 200;
+    public const int ChatContextTokens = 1_000_000;
+    public const int ChatBytes = 20_000_000;
+
     public ObservableCollection<HistoryEntry> Items { get; } = new();
+    public ObservableCollection<ChatEntry> Chats { get; } = new();
+    // History entries and chat messages merged in time order for the window.
+    public ObservableCollection<object> Timeline { get; } = new();
     public event Action? Changed;
 
-    public AnswerHistory(IEnumerable<HistoryTurn>? saved = null)
+    public AnswerHistory(IEnumerable<HistoryTurn>? saved = null, IEnumerable<ChatTurn>? chats = null)
     {
-        if (saved == null) return;
-        foreach (var turn in saved.TakeLast(Limit))
+        Items.CollectionChanged += TimelineSourceChanged;
+        Chats.CollectionChanged += TimelineSourceChanged;
+        if (saved != null)
         {
-            if (turn.Reply == null || turn.Submitted == null) continue;
-            Items.Add(new HistoryEntry(turn with { Reply = turn.Reply with { review_pending = false } }));
+            foreach (var turn in saved.TakeLast(Limit))
+            {
+                if (turn.Reply == null || turn.Submitted == null) continue;
+                Items.Add(new HistoryEntry(turn with { Reply = turn.Reply with { review_pending = false } }));
+            }
         }
+        if (chats != null)
+        {
+            foreach (var turn in chats.TakeLast(ChatLimit))
+                Chats.Add(new ChatEntry(turn.Time, turn.IsUser, turn.Text ?? "", turn.Images ?? Array.Empty<string>()));
+        }
+        TrimChats();
+    }
+
+    static DateTimeOffset TimeOf(object item) => item switch
+    {
+        HistoryEntry entry => entry.Time,
+        ChatEntry chat => chat.Time,
+        _ => DateTimeOffset.MinValue
+    };
+
+    void TimelineSourceChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        if (e.Action is NotifyCollectionChangedAction.Reset)
+        {
+            RebuildTimeline();
+            return;
+        }
+        if (e.Action is NotifyCollectionChangedAction.Add && e.NewItems != null)
+        {
+            foreach (var item in e.NewItems) InsertTimeline(item);
+        }
+        else if (e.Action is NotifyCollectionChangedAction.Remove && e.OldItems != null)
+        {
+            foreach (var item in e.OldItems) Timeline.Remove(item);
+        }
+        else
+        {
+            RebuildTimeline();
+        }
+    }
+
+    void RebuildTimeline()
+    {
+        var all = Items.Cast<object>().Concat(Chats).OrderBy(TimeOf).ToArray();
+        Timeline.Clear();
+        foreach (var item in all) Timeline.Add(item);
+    }
+
+    void InsertTimeline(object item)
+    {
+        var time = TimeOf(item);
+        int at = Timeline.Count;
+        while (at > 0 && TimeOf(Timeline[at - 1]) > time) at--;
+        Timeline.Insert(at, item);
     }
 
     public HistoryEntry Begin(BankItem bank, Question? submitted, string? model, string? effort)
@@ -144,12 +231,58 @@ internal sealed class AnswerHistory
         Changed?.Invoke();
     }
 
+    public ChatEntry AddChat(bool isUser, string text, string[] images)
+    {
+        var entry = new ChatEntry(DateTimeOffset.Now, isUser, text, images.Take(4).ToArray());
+        Chats.Add(entry);
+        TrimChats();
+        Changed?.Invoke();
+        return entry;
+    }
+
+    public IReadOnlyList<ChatMessage> ChatMessages() => Chats
+        .Where(c => !string.IsNullOrWhiteSpace(c.Text) || c.Images.Length > 0)
+        .Select(c => new ChatMessage(c.IsUser ? "user" : "assistant", c.Text, c.Images))
+        .ToArray();
+
+    public ChatTurn[] SnapshotChats() => Chats.TakeLast(ChatLimit)
+        .Select(c => new ChatTurn(c.Time, c.IsUser, c.Text, c.Images)).ToArray();
+
+    public static int EstimateTokens(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return 0;
+        int ascii = 0;
+        foreach (char ch in text) if (ch < 128) ascii++;
+        return (ascii + 3) / 4 + (text.Length - ascii);
+    }
+
+    // Keep the newest messages that fit the same 1M token budget as the
+    // server, plus a bounded local file size for images and very long text.
+    void TrimChats()
+    {
+        int start = Chats.Count;
+        long tokens = 0, bytes = 0;
+        for (int i = Chats.Count - 1; i >= 0; i--)
+        {
+            var chat = Chats[i];
+            long t = EstimateTokens(chat.Text) + 1500L * chat.Images.Length;
+            long b = chat.Text.Length + chat.Images.Sum(x => (long)x.Length) + 64;
+            if (i < Chats.Count - 1 && (tokens + t > ChatContextTokens || bytes + b > ChatBytes)) break;
+            tokens += t;
+            bytes += b;
+            start = i;
+        }
+        start = Math.Max(start, Chats.Count - ChatLimit);
+        for (int i = 0; i < start; i++) Chats.RemoveAt(0);
+    }
+
     public HistoryTurn[] Snapshot() => Items.Select(e => e.Turn)
         .Where(t => t.Reply != null).TakeLast(Limit).ToArray();
 
     public void Clear()
     {
         Items.Clear();
+        Chats.Clear();
         Changed?.Invoke();
     }
 }

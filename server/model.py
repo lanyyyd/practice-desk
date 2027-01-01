@@ -7,6 +7,9 @@ from .questions import Question, StemQuery, EXTRACT, SOLVE, typography, validate
 
 EFFORTS = ("low", "high", "max")
 DEFAULT_EFFORT = "low"
+CHAT_CONTEXT = 1_000_000
+CHAT_OUTPUT = 384_000
+CHAT_TIMEOUT = 900
 
 
 def check_url(url):
@@ -198,3 +201,107 @@ async def list_models(base, key, timeout=20):
     if not ids:
         raise HTTPException(502, "模型接口没有返回可用模型")
     return ids[:200]
+
+
+def estimate_tokens(text):
+    """Conservative local estimate: non-ASCII counts as one token per character."""
+    if not text:
+        return 0
+    ascii_count = len(text.encode("ascii", "ignore"))
+    return (ascii_count + 3) // 4 + (len(text) - ascii_count)
+
+
+def trim_chat(messages):
+    """Keep the newest contiguous messages that fit the 1M token context limit."""
+    kept = []
+    total = 0
+    for message in reversed(messages):
+        tokens = estimate_tokens(message.get("text", "")) + 1500 * len(
+            message.get("images") or []
+        )
+        if kept and total + tokens > CHAT_CONTEXT:
+            break
+        kept.append(message)
+        total += tokens
+    kept.reverse()
+    return kept, len(messages) - len(kept), total
+
+
+def check_chat_image(data):
+    head, _, body = data.partition(",")
+    if head not in ("data:image/png;base64", "data:image/jpeg;base64"):
+        raise HTTPException(422, "聊天图片仅支持 PNG 或 JPEG")
+    try:
+        raw = base64.b64decode(body, validate=True)
+        im = Image.open(io.BytesIO(raw))
+        if im.format not in ("PNG", "JPEG") or im.width * im.height > 6000000:
+            raise ValueError()
+        kind = "png" if im.format == "PNG" else "jpeg"
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(422, "聊天图片无效或像素超过 600 万") from None
+    return "data:image/" + kind + ";base64," + body
+
+
+async def chat(config, messages):
+    if not config.get("key") or not config.get("model"):
+        raise HTTPException(503, "请管理员先配置 AI 模型")
+    effort = config.get("effort") or DEFAULT_EFFORT
+    if effort not in EFFORTS:
+        raise HTTPException(422, "所选思考强度不可用")
+    payload = []
+    for message in messages:
+        images = message.get("images") or []
+        text = message.get("text") or ""
+        if images:
+            parts = []
+            if text:
+                parts.append({"type": "text", "text": text})
+            for image in images:
+                parts.append({"type": "image_url", "image_url": {"url": image}})
+            content = parts
+        else:
+            content = text
+        payload.append({"role": message["role"], "content": content})
+    try:
+        async with asyncio.timeout(CHAT_TIMEOUT):
+            await asyncio.to_thread(check_url, config["base"])
+            async with httpx.AsyncClient(
+                timeout=CHAT_TIMEOUT, trust_env=False
+            ) as client:
+                res = await client.post(
+                    config["base"].rstrip("/") + "/chat/completions",
+                    json=dict(
+                        model=config["model"],
+                        reasoning_effort=effort,
+                        max_tokens=CHAT_OUTPUT,
+                        messages=payload,
+                    ),
+                    headers={"Authorization": "Bearer " + config["key"]},
+                )
+                res.raise_for_status()
+                data = res.json()
+                choice = data["choices"][0]
+                content = choice["message"].get("content")
+                if isinstance(content, list):
+                    content = "".join(
+                        part.get("text", "")
+                        for part in content
+                        if isinstance(part, dict)
+                    )
+                return (
+                    (content or "").strip(),
+                    data.get("usage"),
+                    choice.get("finish_reason"),
+                )
+    except (TimeoutError, httpx.TimeoutException):
+        raise HTTPException(504, "AI 请求超时") from None
+    except HTTPException:
+        raise
+    except httpx.HTTPStatusError as e:
+        raise HTTPException(
+            502, f"模型接口返回 {e.response.status_code}，请检查配置和额度"
+        ) from None
+    except Exception:
+        raise HTTPException(502, "模型连接或返回格式异常") from None
