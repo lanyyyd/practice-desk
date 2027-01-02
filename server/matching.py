@@ -198,6 +198,15 @@ def query_core(text):
     return core(_query_body(text))
 
 
+def complete_short_instruction(text):
+    body = _query_body(text)
+    return bool(
+        body.endswith(("。", "?", "."))
+        and re.match(_SHORT_START, body)
+        and len(core(body)) >= 10
+    )
+
+
 def _stem_key(text):
     """Keep actual wording, symbols and values, unlike a fuzzy search key."""
     text = typography(_LEAD.sub("", unicodedata.normalize("NFKC", text)))

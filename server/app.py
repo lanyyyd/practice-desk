@@ -7,7 +7,14 @@ from fastapi import FastAPI, Depends, Request, HTTPException, Header
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.exceptions import RequestValidationError
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 import httpx
 from cryptography.fernet import Fernet
 from PIL import Image, ImageDraw
@@ -26,6 +33,7 @@ from .questions import (
     StemQuery,
     PartialQuery,
     capture_query,
+    depends_on_picture,
     V030_EXTRACT,
     V031_EXTRACT,
     DEMO,
@@ -34,6 +42,7 @@ from .questions import (
     SOLVE,
     fingerprint,
     option_key,
+    order_sensitive,
     typography,
     project,
     validate,
@@ -280,7 +289,13 @@ async def login(data: Login, request: Request):
     token = secrets.token_urlsafe(32)
     sessions[token] = (data.name, now + 28800)
     event(data.name, 0, "登录")
-    return dict(token=token, admin=bool(row["admin"]), all_banks=True)
+    return dict(
+        token=token,
+        admin=bool(row["admin"]),
+        all_banks=True,
+        ocr_fallback=True,
+        vision=bool(config.get("vision")),
+    )
 
 
 async def user(authorization: Annotated[str, Header()] = ""):
@@ -730,8 +745,9 @@ async def vision_hint(d: VisionHint, u=Depends(user)):
 class Query(ModelRequest):
     progressive: bool = False
     capture: bool = False
-    question: Question | StemQuery | PartialQuery | None = None
+    ocr_fallback: bool = False
     image: str | None = Field(None, max_length=5800000)
+    question: Question | StemQuery | PartialQuery | None = None
     vision_id: VisionId | None = None
 
     @model_validator(mode="before")
@@ -744,6 +760,78 @@ class Query(ModelRequest):
         ):
             return {**data, "question": capture_query(data["question"])}
         return data
+
+    @field_validator("question", mode="wrap")
+    @classmethod
+    def unreadable_capture(cls, value, handler, info):
+        try:
+            return handler(value)
+        except ValidationError:
+            # Noisy OCR (e.g. duplicate or truncated option labels) is a
+            # failed read. Keep the usual validation for all other clients.
+            if (
+                info.data.get("capture")
+                and info.data.get("ocr_fallback")
+                and not info.data.get("image")
+            ):
+                return None
+            raise
+
+
+def vision_available(cfg):
+    # Recheck the live switch after any slow text inference.
+    return bool(
+        cfg.get("vision")
+        and cfg.get("key")
+        and cfg.get("model")
+        and config.get("vision")
+        and config.get("key")
+        and config.get("model")
+    )
+
+
+def need_image(cfg, detail):
+    # Only this explicit signal may cause the desktop to send the same crop.
+    raise HTTPException(
+        422,
+        detail,
+        headers={"X-PracticeDesk-Retry": "vision"} if vision_available(cfg) else None,
+    )
+
+
+async def answer_ocr_text(bank, clue, cfg, u):
+    """A read-only last attempt at answering usable but untyped OCR text."""
+    if (
+        len(clue.options) == 1
+        or (clue.options and order_sensitive(clue))
+        or (
+            not clue.options and getattr(clue, "kind", clue.type) in ("single", "multi")
+        )
+        or len(query_core(clue.stem)) < 4
+    ):
+        need_image(cfg, "题干或选项不完整，请重新框选题目")
+
+    async def solve():
+        async with gate:
+            event(u["name"], bank, "解题")
+            return await model.solve_ocr(cfg, clue)
+
+    key = ("ocr", bank, clue.model_dump_json(), cfg["model"], cfg["effort"])
+    _, task, shared = run_once(key, solve)
+    result = await asyncio.shield(task)
+    await user("Bearer " + u["token"])
+    if not search_enabled(bank):
+        raise HTTPException(403, "题库已停用")
+    if not result:
+        need_image(cfg, "仅凭识别文字无法作答，请补充完整题面")
+    question, answer = result
+    return dict(
+        question=question,
+        submitted_question=clue,
+        source="合并" if shared else "AI",
+        text_only=bool(question.options),
+        **project(question, answer),
+    )
 
 
 async def identify(bank, q, cfg, u, pending=None, *, preferred_bank=0):
@@ -812,14 +900,20 @@ async def resolve(d: Query, u=Depends(user)):
     # Pin the scope for the image, the OCR hint and the final review, even
     # when an administrator changes the switch while a request is in flight.
     bank = 0 if cfg.get("all_banks") else d.bank
-    if bool(d.image) == bool(d.question):
-        raise HTTPException(422, "须提供图片或题目中的一种")
+    ocr = d.capture and d.ocr_fallback and d.image is None
     start = time.monotonic()
     name = u["name"]
     try:
         q, vision_answer, pending = d.question, None, None
+        if ocr and q is None:
+            need_image(cfg, "未识别到可用文字，请重新框选或启用图片识别")
+        if bool(d.image) == bool(q):
+            raise HTTPException(422, "须提供图片或题目中的一种")
         if d.image:
             async with gate:
+                await user("Bearer " + u["token"])
+                if not config.get("vision"):
+                    raise HTTPException(403, "管理员未启用图片识别")
                 event(name, bank, "识图")
                 ref = (u["token"], d.vision_id)
                 if (
@@ -839,11 +933,16 @@ async def resolve(d: Query, u=Depends(user)):
         conflict = False
         try:
             hit, ai = await identify(bank, q, cfg, u, pending, preferred_bank=d.bank)
-        except AmbiguousStem:
+        except AmbiguousStem as exc:
             # A custom extraction/solve protocol may not have an inline answer.
             # Let it solve a complete short prompt without picking an unrelated
             # bank entry. Never use fragments for this or learn the result.
-            if not isinstance(q, Question) or not (
+            if ocr and cfg["key"] and cfg["model"]:
+                if exc.conflict or (
+                    q.type in ("single", "multi") and len(q.options) < 4
+                ):
+                    need_image(cfg, str(exc))
+            elif not isinstance(q, Question) or not (
                 vision_answer
                 or (
                     q.type == "short"
@@ -857,7 +956,13 @@ async def resolve(d: Query, u=Depends(user)):
                 raise
             conflict = True
             hit, ai = None, None
+        if ocr and not hit and vision_available(cfg) and depends_on_picture(q.stem):
+            need_image(cfg, "题目需要查看图表")
         if not hit and not isinstance(q, Question):
+            if ocr and cfg["key"] and cfg["model"]:
+                answer = await answer_ocr_text(bank, q, cfg, u)
+                event(name, bank, answer["source"], (time.monotonic() - start) * 1000)
+                return answer
             raise HTTPException(
                 422,
                 "截图内未包含题目"
@@ -876,6 +981,7 @@ async def resolve(d: Query, u=Depends(user)):
             bank
             and not hit
             and not conflict
+            and not (d.ocr_fallback and d.image)
             and isinstance(q, Question)
             and not q.inferred
             and (
@@ -919,8 +1025,11 @@ async def resolve(d: Query, u=Depends(user)):
                     if hit:
                         target, source = hit.question, "题库"
                 ai = project(target, result)
-            except (ValueError, HTTPException, TimeoutError):
+            except (ValueError, HTTPException, TimeoutError) as exc:
                 if not hit:
+                    if ocr and isinstance(exc, ValueError):
+                        await user("Bearer " + u["token"])
+                        need_image(cfg, "AI 无法根据识别文字作答，请补充完整题面")
                     raise
                 event(name, actual, "AI 复核失败")
 
@@ -944,7 +1053,11 @@ async def resolve(d: Query, u=Depends(user)):
             else str(e),
         ) from None
     except (ValueError, HTTPException) as e:
-        event(name, bank, "失败")
+        retry = (
+            isinstance(e, HTTPException)
+            and (e.headers or {}).get("X-PracticeDesk-Retry") == "vision"
+        )
+        event(name, bank, "OCR 转识图" if retry else "失败")
         if isinstance(e, HTTPException):
             raise
         raise HTTPException(422, "题目或回答格式不完整，请重试") from None

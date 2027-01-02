@@ -18,9 +18,20 @@ def clean_stem(stem):
 
 UI_NOISE = re.compile(r"下一题|上一题|剩余时间|交卷|考生姓名|答题卡")
 
+# These explicit references can only be followed with the original crop.
+# Avoid broad terms such as 图片, 图层, 图形 or 视频 in software questions.
+_VISUAL_REFERENCE = re.compile(
+    r"如[上下左右]?[图表]所示|(?:请看|观察|根据|结合|参照|查看|阅读|分析)[上下左右]?[图表](?:中|所示|回答|判断|可知|[，,。:：])"
+    r"|[上下左右][图表](?:中|所示|标注|箭头|显示|所列)|图中(?:标注|圈出|所示|标出|箭头)"
+)
+
+
+def depends_on_picture(stem):
+    return bool(_VISUAL_REFERENCE.search(re.sub(r"\s+", "", stem)))
+
 
 class StemQuery(BaseModel):
-    """Only for lookup. Never use a fragment as a new exercise or an AI prompt."""
+    """A lookup clue. OCR fallback can assess it, but it is never saved."""
 
     model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
     type: Literal["stem", "single", "multi"] = "stem"

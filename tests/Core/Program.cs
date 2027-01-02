@@ -333,6 +333,8 @@ using (var errorClient = new HttpClient(new ErrorChatHandler()) { BaseAddress = 
 }
 Console.WriteLine("Chat context, streaming reasoning, merging, limits and request payload OK");
 
+OcrFallbackChecks.Run().GetAwaiter().GetResult();
+
 sealed class ChatHandler : HttpMessageHandler
 {
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)

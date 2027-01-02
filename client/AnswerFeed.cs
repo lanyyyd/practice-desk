@@ -97,7 +97,7 @@ internal static class AnswerFeed
     public static async IAsyncEnumerable<Result> Read(HttpClient http, int bank, Question? question,
         string? image, [EnumeratorCancellation] CancellationToken token,
         string? model = null, string? effort = null, Action? uploaded = null, bool capture = false,
-        Func<CancellationToken, Task<Question?>>? localHint = null)
+        Func<CancellationToken, Task<Question?>>? localHint = null, Func<string>? ocrImage = null)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(http.Timeout);
@@ -112,6 +112,10 @@ internal static class AnswerFeed
         };
         if (!string.IsNullOrWhiteSpace(model)) body["model"] = model;
         if (!string.IsNullOrWhiteSpace(effort)) body["effort"] = effort;
+        // Keep the captured pixels on this machine until the server explicitly
+        // requests them. Empty OCR also checks the current server setting first.
+        bool fallback = capture && image == null && ocrImage != null;
+        if (fallback) body["ocr_fallback"] = true;
         var id = image != null && localHint != null ? Guid.NewGuid().ToString("N") : null;
         if (id != null) body["vision_id"] = id;
         using var request = new HttpRequestMessage(HttpMethod.Post, "api/resolve")
@@ -124,6 +128,23 @@ internal static class AnswerFeed
         HttpResponseMessage received;
         try { received = await upload; }
         finally { probe?.Cancel(); }
+        if (fallback && received.StatusCode == HttpStatusCode.UnprocessableEntity &&
+            received.Headers.TryGetValues("X-PracticeDesk-Retry", out var action) &&
+            action.SequenceEqual(new[] { "vision" }))
+        {
+            received.Dispose();
+            ct.ThrowIfCancellationRequested();
+            body["question"] = null;
+            body["image"] = ocrImage!();
+            ct.ThrowIfCancellationRequested();
+            // One retry, one deadline and one history entry. Never re-upload
+            // after a transport/provider error or a partial answer stream.
+            using var retry = new HttpRequestMessage(HttpMethod.Post, "api/resolve")
+            {
+                Content = new JsonRequestContent(body, uploaded)
+            };
+            received = await http.SendAsync(retry, HttpCompletionOption.ResponseHeadersRead, ct);
+        }
         using var response = received;
         await CheckResponse(response, ct);
         if (response.Content.Headers.ContentType?.MediaType != "application/x-ndjson")

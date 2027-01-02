@@ -48,6 +48,7 @@ public partial class MainWindow : Window
     IntPtr target;
     string title = "", previous = "", sent = "", lastQuestion = "";
     bool ready, reading, active, finishing;
+    bool supportsOcrFallback, visionEnabled = true;
     bool answerVisible;
     bool manualRunning;
     bool paused;
@@ -346,6 +347,8 @@ public partial class MainWindow : Window
             var d = await Request<JsonElement>(http, "api/login", new { name = account, password = Password.Password });
             Password.Clear();
             var loginToken = d.GetProperty("token").GetString();
+            supportsOcrFallback = d.TryGetProperty("ocr_fallback", out var fallback) && fallback.ValueKind == JsonValueKind.True;
+            visionEnabled = !d.TryGetProperty("vision", out var vision) || vision.ValueKind == JsonValueKind.True;
             http.DefaultRequestHeaders.Authorization = new("Bearer", loginToken);
             // Chat replies may be long; allow up to 20 minutes for /api/chat only.
             chatHttp = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { BaseAddress = root, Timeout = TimeSpan.FromMinutes(20) };
@@ -485,6 +488,7 @@ public partial class MainWindow : Window
     async void SignOut(object sender, RoutedEventArgs e)
     {
         Stop(); EndHistory(); target = IntPtr.Zero; area = Drawing.Rectangle.Empty; Manual.Clear();
+        supportsOcrFallback = false;
         Model.Items.Clear(); Model.Items.Add("服务端未配置可切换模型"); Model.IsEnabled = false;
         Effort.IsEnabled = false;
         chatHttp?.Dispose(); chatHttp = null;
@@ -600,7 +604,11 @@ public partial class MainWindow : Window
     {
         Stop(); target = IntPtr.Zero;
         if (Bank.SelectedItem == null) { Status.Text = "请先选择题库"; return; }
-        if (Mode.SelectedIndex == 2 && MessageBox.Show("AI 识图将把框选区发送至服务器及模型服务商。请确保没有个人信息，并确认当前练习允许使用 AI。", "图片传输", MessageBoxButton.OKCancel) != MessageBoxResult.OK) return;
+        if (Mode.SelectedIndex == 2 && !visionEnabled)
+        {
+            Status.Text = "管理员未启用图片识别，请使用本地 OCR 或启用后重新登录。";
+            return;
+        }
         WindowState = WindowState.Minimized;
         await Task.Delay(420);
         using var picker = new Selector();
@@ -866,7 +874,7 @@ public partial class MainWindow : Window
         if (mode == 0 && BoundWindowActive())
         {
             // UI Automation often has the complete page text before OCR has
-            // loaded. Race the two locally. Never upload a screenshot here.
+            // loaded. Race the two locally before asking the server for help.
             var a = area; var h = target;
             async Task<Question?> PageText()
             {
@@ -890,7 +898,9 @@ public partial class MainWindow : Window
             if (second != null && (quick == null || second.type != "partial")) return second;
             if (quick != null) return quick;
         }
-        return await local ?? throw new FormatException("截图内未包含题目");
+        var result = await local;
+        if (result == null && !supportsOcrFallback) throw new FormatException("截图内未包含题目");
+        return result;
     }
 
     async void Tick(object? sender, EventArgs e)
@@ -967,7 +977,7 @@ public partial class MainWindow : Window
             var id = q == null ? hash : JsonSerializer.Serialize(q);
             if (id == lastQuestion && current is { review_pending: false }) { Present(); ClearStatus(seq); return; }
             lastQuestion = id; current = null;
-            await Resolve(q, q == null ? Convert.ToBase64String(ScreenApi.Png(bmp)) : null, seq, true, frame: bmp);
+            await Resolve(q, mode == 2 ? Convert.ToBase64String(ScreenApi.Png(bmp)) : null, seq, true, frame: bmp);
         }
         catch (Exception ex) { Fail(ex.Message); }
     }
@@ -1030,7 +1040,7 @@ public partial class MainWindow : Window
                     finally { reading = false; }
                 }
                 if (!revision.Accept(seq)) return;
-                var image = q == null ? Convert.ToBase64String(ScreenApi.Png(bmp)) : null;
+                var image = mode == 2 ? Convert.ToBase64String(ScreenApi.Png(bmp)) : null;
                 if (forced) lastQuestion = q == null ? sent : JsonSerializer.Serialize(q);
                 await Resolve(q, image, seq, forced, preserve: true, frame: bmp);
             }
@@ -1077,11 +1087,25 @@ public partial class MainWindow : Window
         var book = history;
         var entry = book.Begin(item, question, model, effort);
         int selected = Kind.SelectedIndex;
+        string OriginalCrop()
+        {
+            token.ThrowIfCancellationRequested();
+            if (!revision.Accept(seq) || book != history || finishing)
+                throw new OperationCanceledException();
+            // Success now depends on image content. Two diagrams can have
+            // the exact same OCR text, so text alone cannot reuse this reply.
+            if (auto) lastQuestion = sent;
+            entry.UseImageTranscription();
+            Status.Text = "识别文字不足，正在发送原选区截图进行 AI 识图…";
+            BeginUpload(seq);
+            return Convert.ToBase64String(ScreenApi.Png(frame!));
+        }
         try
         {
             await foreach (var r in AnswerFeed.Read(http, item.id, question, image, token, model, effort,
                 () => PostUploaded(seq), capture: auto || preserve || question?.inferred == true,
-                localHint: image != null && frame != null ? ct => LocalProbe(frame, selected, ct) : null))
+                localHint: image != null && frame != null ? ct => LocalProbe(frame, selected, ct) : null,
+                ocrImage: supportsOcrFallback && frame != null && image == null ? OriginalCrop : null))
             {
                 if (token.IsCancellationRequested || book != history) return;
                 book.Receive(entry, r);

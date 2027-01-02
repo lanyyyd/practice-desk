@@ -37,6 +37,9 @@
    <TextBlock Text="服务器地址"/><TextBox x:Name="Address" Text="https://r.teatt.top"/>
    <TextBlock Text="账号"/><TextBox x:Name="Username"/>
    <TextBlock Text="密码"/><PasswordBox Padding="9" Margin="0,5,0,14" x:Name="Password"/>
+   <Border Background="#EDF7F5" CornerRadius="8" Padding="12,9" Margin="0,0,0,7">
+    <TextBlock Foreground="#165C56" FontSize="13" LineHeight="21" Text="登录成功即表示同意将题目文字发送给练习服务器及其 AI 服务商。服务器启用识图后，使用 AI 直接识图或本地识别信息不足时，还会发送本次框选区域的截图。请勿框入个人信息。"/>
+   </Border>
    <Button x:Name="Login" Content="登录" Click="SignIn" Background="#08766F" Foreground="White"/>
    <TextBlock Margin="0,18,0,0" Foreground="#627885" Text="仅用于允许 AI 辅助的练习。题库按科目共享，最近 100 条答题历史按账号加密保存在本机，可随时清空。远程连接请使用 HTTPS。"/>
   </StackPanel></Border>
@@ -57,7 +60,7 @@
    <StackPanel><TextBlock Text="截图快捷键"/><TextBox x:Name="Hotkey" Text="F8" IsReadOnly="True" IsReadOnlyCaretVisible="False" Cursor="Hand" HorizontalContentAlignment="Center" ToolTip="点击后按下组合键，例如 F8 或 Ctrl+Alt+Q" PreviewKeyDown="RecordHotkey"/></StackPanel>
   </UniformGrid>
   <WrapPanel><Button Content="框选并开始" Click="SelectArea" Background="#08766F" Foreground="White"/><Button x:Name="PauseButton" Content="暂停" Click="Pause"/><Button Content="重新识别" Click="Retry"/><Button Content="模拟页" Click="Demo"/></WrapPanel>
-  <TextBlock Margin="0,7,0,0" FontSize="12" Foreground="#607688" Text="自动识别会同时读取选区文字并运行本地 OCR。手动模式按快捷键截图，旧答案保留到新答案出现。可只框题干片段，选项不全时按答案文字核对。切换窗口后会暂停自动读取。"/>
+  <TextBlock Margin="0,7,0,0" FontSize="12" Foreground="#607688" Text="本地识别先查题库，未命中时由 AI 尝试按文字作答。文字不足且服务器已启用识图时，会自动发送本次选区截图。手动模式按快捷键截图，旧答案保留到新答案出现。"/>
  </StackPanel></Border>
  <Border Style="{StaticResource card}"><StackPanel>
   <TextBlock Text="答案窗口" FontWeight="Bold" FontSize="16" Margin="0,0,0,7"/>

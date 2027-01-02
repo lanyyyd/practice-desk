@@ -115,6 +115,7 @@ function overview() {
       ? Math.round((100 * (stats["题库"] || 0)) / total) + "%"
       : "—",
     识图请求: stats["识图"],
+    "OCR 转识图": stats["OCR 转识图"],
     "AI 解题": (stats["解题"] || 0) + (stats["候选核对"] || 0) + (stats["简答缩写"] || 0) + (stats["简答重答"] || 0),
     合并请求: stats["合并"],
     失败请求: stats["失败"],

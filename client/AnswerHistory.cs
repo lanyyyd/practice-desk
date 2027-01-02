@@ -151,6 +151,15 @@ internal sealed class HistoryEntry(HistoryTurn turn) : INotifyPropertyChanged
     public string ShortenTip => HasAi ? "将当前 AI 答案缩写成编号要点" : "将题库答案缩写成编号要点";
 
     void Notify() => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(null));
+    internal void UseImageTranscription()
+    {
+        // Replace an unusable OCR fragment in this same pending entry with
+        // the transcription from the image response. Never retain pixels.
+        if (Turn.Reply != null || Turn.Submitted == null) return;
+        Turn = Turn with { Submitted = null };
+        Notify();
+    }
+
     internal void Receive(Result reply)
     {
         Turn = Turn with
