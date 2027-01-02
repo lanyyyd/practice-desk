@@ -187,8 +187,59 @@ function users() {
     say("账号已保存");
   });
 }
+async function reviewBanks() {
+  const button = $("reviewBanks");
+  const panel = $("reviewPanel");
+  button.disabled = true;
+  try {
+    const { total, groups } = await api("admin/bank-review");
+    if (!panel.isConnected) return;
+    const sources = new Map(state.banks.map((b) => [b.id, b.name]));
+    const kinds = {
+      single: "单选",
+      multi: "多选",
+      blank: "填空",
+      judge: "判断",
+      short: "简答",
+    };
+    const labels = {
+      conflict: "答案冲突",
+      options: "需核对选项",
+      type: "题型或空数不同",
+      references: "简答多版本",
+    };
+    const list = groups.map(({ reason, stem, entries }) => {
+      const rows = entries.map((item) => [
+        "<b>#" + item.id + "</b> · " + esc(sources.get(item.bank)) +
+          "<br><small>" + kinds[item.type] + "</small>" +
+          (item.conflict ? ' <span class="conflict">答案冲突</span>' : ""),
+        item.options.length ? item.options.map(esc).join("<br>") : "—",
+        item.answers.map(esc).join("、"),
+      ]);
+      return (
+        '<details><summary><b class="' + (reason === "conflict" ? "conflict" : "") +
+        '">' + labels[reason] + "</b> " + esc(stem) + "</summary>" +
+        table(["记录 ID 与来源", "选项", "题库答案"], rows) + "</details>"
+      );
+    });
+    panel.innerHTML =
+      "<p>已检查全部启用题库中的 " + total + " 条记录，" +
+      (groups.length ? "发现 " + groups.length + " 组同题差异。展开可对照原答案。" : "未发现同题差异。") +
+      "</p>" + list.join("");
+    button.textContent = "重新检查";
+    $("hideReview").hidden = false;
+  } finally {
+    button.disabled = false;
+  }
+}
 function banks() {
   $("body").innerHTML =
+    '<article><div class="row"><h2>全题库模式</h2>' +
+    check("allBanks", "开启全题库查题", state.all_banks) +
+    "</div><p>开启后，即使成员只选了一科，也会搜索全部已启用题库。关闭后按客户端选择查找。</p>" +
+    "<p>同一道简答题有多份参考答案时，优先显示所选科目的版本，否则显示最早入库的版本。全题库查询不会自动保存新题。</p>" +
+    '<div class="row"><button id="reviewBanks">检查同题差异</button><button id="hideReview" hidden>收起结果</button><small>仅检查已启用题库，不会修改题目。</small></div>' +
+    '<div id="reviewPanel" aria-live="polite"></div></article>' +
     '<article><form class="row" id="add"><input id="new" placeholder="输入科目名称" required><button class="primary">新建题库</button></form>' +
     state.banks
       .map(
@@ -212,6 +263,28 @@ function banks() {
   $("add").onsubmit = run(async () => {
     await api("bank", { name: $("new").value });
     await load(page);
+  });
+  $("reviewBanks").onclick = run(reviewBanks);
+  $("hideReview").onclick = () => {
+    $("reviewPanel").replaceChildren();
+    $("hideReview").hidden = true;
+    $("reviewBanks").textContent = "检查同题差异";
+  };
+  $("allBanks").onchange = run(async (event) => {
+    const box = event.target;
+    const on = box.checked;
+    box.disabled = true;
+    try {
+      const saved = await api("all-banks", { enabled: on });
+      if (!box.isConnected) return;
+      state.all_banks = box.checked = saved.all_banks;
+      say(on ? "已开启全题库模式" : "已关闭全题库模式");
+    } catch (e) {
+      box.checked = !on;
+      throw e;
+    } finally {
+      box.disabled = false;
+    }
   });
   state.banks.forEach(
     (b) =>
@@ -244,7 +317,7 @@ function banks() {
       items.map((x) => {
         const q = JSON.parse(x.question);
         return [
-          esc(q.stem) + "<br><small>" + esc(q.options.join(" / ")) + "</small>",
+          "<small>#" + x.id + "</small> " + esc(q.stem) + "<br><small>" + esc(q.options.join(" / ")) + "</small>",
           esc(JSON.parse(x.result).answers.join("、")),
           '<button id="r' + x.id + '">下架</button>',
         ];

@@ -12,13 +12,22 @@ import httpx
 from cryptography.fernet import Fernet
 from PIL import Image, ImageDraw
 from . import model
-from .matching import AmbiguousStem, QuestionIndex, same_answer, core, query_core
+from .matching import (
+    AmbiguousStem,
+    Match,
+    QuestionIndex,
+    same_answer,
+    core,
+    query_core,
+    supports_short_hint,
+)
 from .questions import (
     Question,
     StemQuery,
     PartialQuery,
     capture_query,
     V030_EXTRACT,
+    V031_EXTRACT,
     DEMO,
     EXTRACT,
     V014_EXTRACT,
@@ -39,6 +48,7 @@ DEFAULT = dict(
     key="",
     vision=False,
     json_mode=False,
+    all_banks=False,
     timeout=40,
     parallel=3,
     extract=EXTRACT,
@@ -139,7 +149,7 @@ def init():
     config["models"] = list(config.get("models") or [])
     # Older installations persisted the then-default prompt with the key.
     # Leave custom prompts intact and upgrade only an exact default.
-    if config["extract"] in (V014_EXTRACT, V030_EXTRACT):
+    if config["extract"] in (V014_EXTRACT, V030_EXTRACT, V031_EXTRACT):
         config["extract"] = EXTRACT
     gate = asyncio.Semaphore(config["parallel"])
     if not one("select 1 from users where admin=1"):
@@ -326,8 +336,10 @@ def load_index():
     return question_index
 
 
-def lookup(bank, q, *, verify_edits=False):
-    return load_index().find(bank, q, verify_edits=verify_edits)
+def lookup(bank, q, *, verify_edits=False, preferred_bank=0):
+    return load_index().find(
+        bank, q, verify_edits=verify_edits, preferred_bank=preferred_bank
+    )
 
 
 async def work(bank, q, name, compare, cfg):
@@ -356,6 +368,8 @@ class VisionRequest:
     cfg: dict
     key: tuple | None = None
     task: asyncio.Task | None = None
+    preferred_bank: int = 0
+    short_hint: Match | None = None
 
 
 def run_once(key, factory, pending=None):
@@ -683,13 +697,20 @@ async def vision_hint(d: VisionHint, u=Depends(user)):
     if not pending or pending.task or gate.locked() or not search_enabled(pending.bank):
         return {}
     try:
-        hit = lookup(pending.bank, d.question, verify_edits=True)
+        hit = lookup(
+            pending.bank,
+            d.question,
+            verify_edits=True,
+            preferred_bank=pending.preferred_bank,
+        )
     except AmbiguousStem as exc:
         if exc.candidates:
             pending.key, pending.task, _ = start_confirmation(
                 pending.bank, d.question, exc.candidates, pending.cfg, u
             )
         return {}
+    if hit and hit.score == 1.0 and hit.question.type == "short":
+        pending.short_hint = hit
     # Even four visible options can accompany a truncated stem. Skip an
     # extra solve only when the page is already the full known question.
     if (
@@ -725,11 +746,28 @@ class Query(ModelRequest):
         return data
 
 
-async def identify(bank, q, cfg, u, pending=None):
+async def identify(bank, q, cfg, u, pending=None, *, preferred_bank=0):
     try:
-        return lookup(bank, q, verify_edits=bool(cfg["key"] and cfg["model"])), None
+        hit = lookup(
+            bank,
+            q,
+            verify_edits=bool(cfg["key"] and cfg["model"]),
+            preferred_bank=preferred_bank,
+        )
+        return hit, None
     except AmbiguousStem as exc:
         choices = exc.candidates
+        # A local, fully matched short prompt can disambiguate a literal
+        # fragment of the same image. It never replaces a complete vision
+        # result, a conflicting clue or an explicit model rejection.
+        if (
+            not exc.conflict
+            and not choices
+            and pending
+            and supports_short_hint(q, pending.short_hint)
+        ):
+            ensure_available(pending.short_hint)
+            return pending.short_hint, None
         if not choices or not cfg.get("key") or not cfg.get("model"):
             raise
         # Only send a short list of plausible question texts. A model cannot
@@ -770,8 +808,10 @@ def same_visible_question(q, hit):
 
 @api.post("/api/resolve")
 async def resolve(d: Query, u=Depends(user)):
-    bank = d.bank
     cfg = request_config(d)
+    # Pin the scope for the image, the OCR hint and the final review, even
+    # when an administrator changes the switch while a request is in flight.
+    bank = 0 if cfg.get("all_banks") else d.bank
     if bool(d.image) == bool(d.question):
         raise HTTPException(422, "须提供图片或题目中的一种")
     start = time.monotonic()
@@ -788,7 +828,9 @@ async def resolve(d: Query, u=Depends(user)):
                     and cfg["model"]
                     and ref not in active_visions
                 ):
-                    pending = active_visions[ref] = VisionRequest(bank, cfg)
+                    pending = active_visions[ref] = VisionRequest(
+                        bank, cfg, preferred_bank=d.bank
+                    )
                 try:
                     q, vision_answer = await model.read_image(cfg, d.image)
                 finally:
@@ -796,11 +838,22 @@ async def resolve(d: Query, u=Depends(user)):
                         active_visions.pop(ref, None)
         conflict = False
         try:
-            hit, ai = await identify(bank, q, cfg, u, pending)
+            hit, ai = await identify(bank, q, cfg, u, pending, preferred_bank=d.bank)
         except AmbiguousStem:
-            # A valid independent answer to a complete image is still usable
-            # when the bank has conflicting records. Never store it as a fix.
-            if not vision_answer or not isinstance(q, Question):
+            # A custom extraction/solve protocol may not have an inline answer.
+            # Let it solve a complete short prompt without picking an unrelated
+            # bank entry. Never use fragments for this or learn the result.
+            if not isinstance(q, Question) or not (
+                vision_answer
+                or (
+                    q.type == "short"
+                    and not q.inferred
+                    and q.stem.endswith(("。", "？", "?"))
+                    and len(query_core(q.stem)) >= 10
+                    and cfg["key"]
+                    and cfg["model"]
+                )
+            ):
                 raise
             conflict = True
             hit, ai = None, None
@@ -885,7 +938,10 @@ async def resolve(d: Query, u=Depends(user)):
     except AmbiguousStem as e:
         event(name, bank, "失败")
         raise HTTPException(
-            422, "截图内未包含题目" if d.image and not d.capture else str(e)
+            422,
+            "截图内未包含题目"
+            if d.image and not d.capture and not e.conflict
+            else str(e),
         ) from None
     except (ValueError, HTTPException) as e:
         event(name, bank, "失败")
@@ -956,6 +1012,23 @@ async def edit_bank(d: Bank, u=Depends(admin)):
     return {}
 
 
+class AllBanks(BaseModel):
+    enabled: bool
+
+
+@api.post("/api/all-banks")
+async def toggle_all_banks(d: AllBanks, u=Depends(admin)):
+    global config
+    updated = dict(config, all_banks=d.enabled)
+    write(
+        "insert or replace into settings values (1,?)",
+        cipher.encrypt(json.dumps(updated).encode()),
+    )
+    config = updated
+    event(u["name"], 0, "开启全题库模式" if d.enabled else "关闭全题库模式")
+    return {"all_banks": config["all_banks"]}
+
+
 class Settings(BaseModel):
     key: str = Field("", max_length=4096)
     base: str = Field(max_length=500)
@@ -979,6 +1052,7 @@ async def settings(d: Settings, u=Depends(admin)):
     if not d.key and d.base != config["base"]:
         raise HTTPException(400, "更改地址时请重新输入密钥")
     c = d.model_dump()
+    c["all_banks"] = bool(config.get("all_banks", False))
     models = []
     for name in c.get("models") or []:
         name = str(name).strip()
@@ -1036,10 +1110,37 @@ async def overview(u=Depends(admin)):
             "select b.*,count(q.id) as n from banks b left join questions q on q.bank=b.id group by b.id"
         ),
         settings={k: v for k, v in config.items() if k != "key"},
+        all_banks=bool(config.get("all_banks")),
         configured=bool(config["key"]),
         stats=stats,
         events=rows("select * from events order by id desc limit 60"),
     )
+
+
+@api.get("/api/admin/bank-review")
+async def bank_review(u=Depends(admin)):
+    index = load_index()
+    groups = []
+    for reason, items in index.review_groups():
+        groups.append(
+            dict(
+                reason=reason,
+                stem=items[0].question.stem,
+                entries=[
+                    dict(
+                        id=item.row_id,
+                        bank=item.bank,
+                        type=item.question.type,
+                        options=item.question.options,
+                        answers=item.result["answers"],
+                        conflict=(0, item.row_id) in index.conflicts,
+                    )
+                    for item in items
+                ],
+            )
+        )
+    groups.sort(key=lambda group: group["reason"] != "conflict")
+    return dict(total=len(index.entries), groups=groups)
 
 
 @api.get("/api/questions")

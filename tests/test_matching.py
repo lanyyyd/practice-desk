@@ -161,3 +161,174 @@ def test_inferred_type_may_recover_multi_and_order_dependent_options_stay_strict
         is None
     )
     assert index.find(0, PANEL) is None
+
+
+ARCHIVE = Question(type="short", stem="简述Studio Pro中管理片段的基本流程。")
+EXPORT = Question(type="short", stem="简述Studio导出高清MP4文件的编码参数。")
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        ARCHIVE,
+        ARCHIVE.model_copy(update={"stem": "1. " + ARCHIVE.stem}),
+        StemQuery(stem="１． 简述 Studio Pro 中管理片段的基本流程。"),
+        StemQuery(stem="管理片段的基本流程"),
+        PartialQuery(type="partial", stem="Studio Pro中管理片段"),
+    ],
+)
+def test_short_references_are_scoped_stable_and_read_only(prompt):
+    rows = [
+        row(70, ARCHIVE, "另一份参考文本", 2),
+        row(42, ARCHIVE, "较早的参考文本", 7),
+        row(71, EXPORT, "导出参数", 7),
+    ]
+    for order in (rows, reversed(rows)):
+        index = QuestionIndex(order)
+        for preferred, expected in ((0, 42), (2, 70), (7, 42), (3, 42)):
+            hit = index.find(0, prompt, preferred_bank=preferred, verify_edits=True)
+            assert hit.row_id == expected and hit.question == ARCHIVE
+        assert index.find(7, prompt, preferred_bank=2).row_id == 42
+        assert index.find(2, prompt).row_id == 70
+        assert index.find(3, prompt) is None
+        assert len(index.entries) == 3
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "尾部渲染。 4. ",
+        "尾部渲染。4.",
+        "尾部渲染。\n４．",
+        "尾部渲染。第4题：",
+        "尾部渲染。4、",
+        "尾部渲染。（4）",
+        "尾部渲染。 4.【简答题】",
+        "尾部渲染。4",
+        "尾部渲染4.",
+        "④ ",
+        "4 。 ",
+        "4 ",
+    ],
+)
+def test_cropped_previous_answer_before_numbered_prompt(prefix):
+    index = QuestionIndex([row(8, EXPORT, "参数"), row(9, ARCHIVE, "流程", 2)])
+    text = prefix + "简述 Studio 导出高清 MP4 文件的编码参数。"
+    for query in (
+        StemQuery(stem=text),
+        Question(type="short", stem=text),
+        PartialQuery(type="partial", stem=text),
+    ):
+        assert index.find(0, query, verify_edits=True).row_id == 8
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "帧率25。4. " + EXPORT.stem,
+        "不要转码。4. " + EXPORT.stem,
+        "简述片段归档流程。4. " + EXPORT.stem,
+        "3. 简述片段归档流程。4. " + EXPORT.stem,
+        "片段。4.2" + EXPORT.stem,
+        "压缩格式H.264" + EXPORT.stem,
+        "MP4" + EXPORT.stem,
+        "片段。4. " + EXPORT.stem.replace("MP4", "MP3"),
+        "片段。4. " + EXPORT.stem.replace("导出", "导入"),
+    ],
+)
+def test_numbered_cleanup_preserves_context_values_and_other_questions(text):
+    index = QuestionIndex([row(8, EXPORT, "参数")])
+    assert index.find(0, StemQuery(stem=text), verify_edits=True) is None
+
+
+def test_full_stem_precedes_a_similar_longer_question_but_shared_crop_is_a_tie():
+    extended = EXPORT.model_copy(update={"stem": EXPORT.stem + "同时给出音频设置。"})
+    index = QuestionIndex(
+        [
+            row(1, extended, "另一题"),
+            row(2, EXPORT, "一种写法", 2),
+            row(3, EXPORT, "另一种写法", 3),
+        ]
+    )
+    assert index.find(0, StemQuery(stem="4. " + EXPORT.stem)).row_id == 2
+    assert index.find(0, StemQuery(stem=extended.stem)).row_id == 1
+    with pytest.raises(AmbiguousStem):
+        index.find(0, StemQuery(stem="导出高清MP4文件"), preferred_bank=2)
+
+
+def test_consensus_without_options_does_not_hide_real_conflicts():
+    q = Question(
+        type="single", stem="视频发布时常用的格式是？", options=["MP4（H.264）", "AVI"]
+    )
+    alt = q.model_copy(update={"options": ["MOV", "MP4 (H.264)"]})
+    third = q.model_copy(update={"options": ["MOV", "MP4 (H.265)"]})
+    first = [row(8, q, q.options[0]), row(9, alt, alt.options[1], 2)]
+    clue = StemQuery(stem=q.stem)
+    hit = QuestionIndex(first).find(0, clue)
+    assert hit.text_only and hit.options_from_bank
+    assert hit.result["answers"] == [q.options[0]]
+    conflict = QuestionIndex(first + [row(10, third, third.options[1], 3)])
+    with pytest.raises(AmbiguousStem):
+        conflict.find(0, clue, preferred_bank=1)
+    assert conflict.find(0, third).row_id == 10
+    assert (
+        conflict.find(
+            0, PartialQuery(type="partial", stem=q.stem, options=["AVI"])
+        ).row_id
+        == 8
+    )
+
+
+def test_conflicting_objective_answers_still_require_disambiguation():
+    blank = Question(type="blank", stem="标准采样数为____个。")
+    for question, a, b in [(PANEL, "用户界面", "常规"), (blank, "12", "24")]:
+        index = QuestionIndex([row(1, question, a), row(2, question, b, 2)])
+        for query in [question, StemQuery(stem=question.stem)]:
+            with pytest.raises(AmbiguousStem):
+                index.find(0, query, preferred_bank=1)
+
+
+def test_literal_short_instruction_keeps_distinctive_crop_ahead_of_software_name():
+    unrelated = PANEL.model_copy(
+        update={"stem": "Studio导出媒体时，可以选择的内容有哪些？"}
+    )
+    index = QuestionIndex(
+        [row(1, unrelated, "常规"), row(2, EXPORT, "例一"), row(3, ARCHIVE, "例二", 2)]
+    )
+    assert (
+        index.find(0, StemQuery(stem="简述 Studio 导出"), verify_edits=True).row_id == 2
+    )
+    with pytest.raises(AmbiguousStem):
+        index.find(0, StemQuery(stem="简述Studio"), verify_edits=True)
+
+
+def test_exact_fingerprint_may_not_resolve_opposing_answers_by_a_serial_or_space():
+    first = Question(
+        type="single", stem="在 Studio 中默认选择哪个轨道？", options=["首轨", "末轨"]
+    )
+    second = first.model_copy(update={"stem": "3.在Studio中默认选择哪个轨道？"})
+    complete = second.model_copy(
+        update={"options": ["首轨", "末轨", "当前轨", "所有轨道"]}
+    )
+    index = QuestionIndex(
+        [
+            row(1, first, "首轨", 1),
+            row(2, second, "末轨", 2),
+            row(3, complete, "当前轨", 1),
+        ]
+    )
+    for query in (first, second, first.model_copy(update={"stem": "5. " + first.stem})):
+        with pytest.raises(AmbiguousStem, match="同题答案冲突"):
+            index.find(0, query, preferred_bank=1)
+    assert index.find(0, complete).row_id == 3
+    assert index.find(1, first).row_id == 1
+    assert index.find(2, second).row_id == 2
+
+
+def test_short_reference_versions_do_not_exhaust_the_fuzzy_shortlist():
+    rows = [row(i, ARCHIVE, f"版本{i}", i) for i in range(1, 70)]
+    index = QuestionIndex([*rows, row(70, EXPORT, "另一题", 1)])
+    clue = StemQuery(stem="管理片段的基本流程")
+    assert index.find(0, clue, preferred_bank=69).row_id == 69
+    with pytest.raises(AmbiguousStem):
+        index.find(0, StemQuery(stem="简述Studio"))

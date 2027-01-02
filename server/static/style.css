@@ -204,6 +204,38 @@ a {
 .scroll {
   overflow: auto;
 }
+#reviewPanel p {
+  margin: 15px 0 8px;
+}
+#reviewPanel details {
+  border-top: 1px solid #e1e8ed;
+  overflow-wrap: anywhere;
+}
+#reviewPanel summary {
+  cursor: pointer;
+  padding: 12px 0;
+}
+#reviewPanel summary b {
+  color: #0c655b;
+  margin-right: 8px;
+}
+#reviewPanel .conflict {
+  color: #ab3624;
+}
+#reviewPanel td {
+  vertical-align: top;
+  white-space: pre-wrap;
+}
+#reviewPanel td:first-child {
+  width: 24%;
+  min-width: 108px;
+}
+#reviewPanel td:nth-child(2) {
+  min-width: 55px;
+}
+#reviewPanel td:last-child {
+  min-width: 140px;
+}
 table {
   width: 100%;
   border-collapse: collapse;

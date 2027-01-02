@@ -98,13 +98,16 @@ class Match:
 
 
 class AmbiguousStem(ValueError):
-    def __init__(self, candidates=()):
-        super().__init__(
-            "匹配依据不足，请补充题干或选项"
-            if len(candidates) == 1
-            else "多道题同样匹配，请补充题干或选项"
-        )
+    def __init__(self, candidates=(), *, conflict=False):
+        if conflict:
+            message = "同题答案冲突，请补全选项或核对题库"
+        elif len(candidates) == 1:
+            message = "匹配依据不足，请补充题干或选项"
+        else:
+            message = "多道题同样匹配，请补充题干或选项"
+        super().__init__(message)
         self.candidates = candidates
+        self.conflict = conflict
 
 
 # A title may precede a question number in an OCR line. A number inside
@@ -134,9 +137,37 @@ _CAPTION = re.compile(
     r"(?!的|中|与|和|是|有|是否|包括|属于)\s*(?:[-·|]\s*)?"
 )
 
+# A cropped line from the preceding answer can end immediately before the
+# next question number. The desktop OCR may concatenate the two lines.
+_PREVIOUS_TAIL = re.compile(
+    r"^(?P<tail>[^。.!！?？\r\n]{1,16})(?:。|(?<![A-Za-z])\.)\s*"
+    r"(?:第\s*\d{1,4}\s*题[.:、]?|\d{1,3}\s*[.、。)](?!\d)|\(\d{1,3}\))\s*"
+)
+_SHORT_START = r"(?:请\s*)?(?:简述|概述|试述|简要(?:说明|分析|描述)|谈谈)"
+# OCR can lose the period after a serial. Require an explicit short-answer
+# instruction immediately after it, so a format like MP4 or H.264 survives.
+_SHORT_SERIAL = re.compile(
+    rf"^(?:(?P<tail>[^。.!！?？\r\n\d]{{1,16}}?)(?:(?<=[\u3400-\u9fff])|。|(?<![A-Za-z])\.|\s)\s*)?"
+    rf"\d{{1,3}}(?:\s*[.:、。)])?\s*(?={_SHORT_START})"
+)
+_QUESTION_WORD = re.compile(
+    r"请|简述|说明|分析|问答|回答|下列|以下|什么|如何|哪|是否|为什么|谈谈|试述"
+)
 
-def query_core(text):
+
+def _query_body(text):
     text = capture_text(unicodedata.normalize("NFKC", text)).strip()
+    tail = _PREVIOUS_TAIL.match(text) or _SHORT_SERIAL.match(text)
+    if tail:
+        prefix, rest = tail["tail"] or "", text[tail.end() :]
+        # Keep actual questions, numbered lists, units and critical context.
+        if (
+            len(rest) >= 8
+            and not _QUESTION_WORD.search(prefix)
+            and not any(_flags(prefix))
+            and not _LEAD.match(rest)
+        ):
+            text = rest
     # OCR sometimes joins the title, question number, type and points on
     # one line. Strip only explicit prefixes, never all numbers/punctuation.
     title = _TITLE.match(text)
@@ -160,7 +191,35 @@ def query_core(text):
             text = text[heading.end() :]
         if before == text:
             break
-    return core(text)
+    return text
+
+
+def query_core(text):
+    return core(_query_body(text))
+
+
+def _stem_key(text):
+    """Keep actual wording, symbols and values, unlike a fuzzy search key."""
+    text = typography(_LEAD.sub("", unicodedata.normalize("NFKC", text)))
+    return re.sub(r"(?<=[\u3400-\u9fff]) +| +(?=[\u3400-\u9fff])", "", text)
+
+
+def supports_short_hint(query, hit):
+    """Only supplement a partial transcription with exact OCR of this upload."""
+    if not hit or hit.score != 1.0 or hit.question.type != "short" or query.options:
+        return False
+    if isinstance(query, PartialQuery):
+        if query.kind not in ("stem", "short"):
+            return False
+    elif not isinstance(query, StemQuery) or query.type != "stem" or query.complete:
+        return False
+    part = _stem_key(_query_body(query.stem))
+    whole = _stem_key(hit.question.stem)
+    return (
+        len(_GENERIC.sub("", core(part))) >= 6
+        and part in whole
+        and stem_score(core(part), core(whole)) > 0
+    )
 
 
 def _terms(s):
@@ -175,6 +234,25 @@ def _flags(s):
 
 def _option_text(s):
     return typography(unicodedata.normalize("NFKC", s)).casefold()
+
+
+def _answer_key(entry):
+    """Compare choice texts across banks without assuming a page order."""
+    q = entry.question
+    answers = entry.result["answers"]
+    if q.type not in ("single", "multi"):
+        return tuple(answers)
+
+    def clean(value):
+        # e.g. "MP4（H.264）" and "MP4 (H.264)". Keep case, operators,
+        # decimal points, and whitespace inside values or between words.
+        value = value.replace("（", "(").replace("）", ")")
+        return re.sub(r"\s+(?=[()])|(?<=\()\s+", "", value)
+
+    if len(set(map(clean, q.options))) != len(q.options):
+        # The formatting itself distinguishes options on this page.
+        return ("literal", *sorted(answers))
+    return ("formatted", *sorted(map(clean, answers)))
 
 
 def _local(query, stored, evidence):
@@ -305,6 +383,7 @@ class QuestionIndex:
         self.terms = defaultdict(list)
         self.options = defaultdict(list)
         self.exact = defaultdict(list)
+        self.stems = defaultdict(list)
         for row in rows:
             q = Question.model_validate_json(row["question"])
             text = core(q.stem)
@@ -322,6 +401,7 @@ class QuestionIndex:
                 )
             )
             self.exact[row["exact"]].append(idx)
+            self.stems[_stem_key(q.stem)].append(idx)
             for term in _terms(text):
                 self.terms[term].append(idx)
             for value in set(values):
@@ -330,8 +410,34 @@ class QuestionIndex:
             term: 1 + log((len(self.entries) + 1) / (1 + len(indices)))
             for term, indices in self.terms.items()
         }
+        self.short_versions = []
+        self.conflicts = set()
+        for indices in self.stems.values():
+            if len(indices) > 1:
+                self._index_versions(indices)
 
-    def _rank(self, needle, values, bank):
+    def _index_versions(self, indices):
+        """Group references without modifying the import keys or source data."""
+        shorts = []
+        objective = defaultdict(list)
+        for idx in indices:
+            item = self.entries[idx]
+            q = item.question
+            if q.type == "short":
+                shorts.append(idx)
+                continue
+            # A strict fingerprint can differ just because the page has a
+            # number or extra spaces. Such differences cannot resolve opposite
+            # answers to the same options. Single-bank scope remains separate.
+            for scope in (0, item.bank):
+                objective[scope, q.type, q.blanks, tuple(item.key)].append(item)
+        if len(shorts) > 1:
+            self.short_versions.append(shorts)
+        for (scope, *_), items in objective.items():
+            if len(items) > 1 and len({_answer_key(x) for x in items}) > 1:
+                self.conflicts.update((scope, x.row_id) for x in items)
+
+    def _rank(self, needle, values, bank, preferred_bank=0):
         votes = defaultdict(float)
         for term in _terms(needle):
             indices = self.terms.get(term)
@@ -347,13 +453,93 @@ class QuestionIndex:
                     votes[idx] += weight
         if bank:
             votes = {i: v for i, v in votes.items() if self.entries[i].bank == bank}
+        # Keep a single reference even for cropped prompts. Collapse before
+        # the shortlist limit so duplicates cannot displace a different topic.
+        for versions in self.short_versions:
+            present = [i for i in versions if i in votes]
+            if len(present) > 1:
+                keep = min(
+                    present,
+                    key=lambda i: self._priority(self.entries[i], preferred_bank),
+                )
+                for i in present:
+                    if i != keep:
+                        del votes[i]
         return nlargest(48, votes, key=votes.get), votes
 
-    def find(self, bank, query, *, verify_edits=False):
+    @staticmethod
+    def _priority(item, preferred_bank):
+        return item.bank != preferred_bank, item.row_id
+
+    def _difference(self, entries, bank):
+        first = entries[0]
+        q = first.question
+        if len(entries) <= 1:
+            return None
+        if any((bank, item.row_id) in self.conflicts for item in entries):
+            return "conflict"
+        if any(
+            item.question.type != q.type or item.question.blanks != q.blanks
+            for item in entries[1:]
+        ):
+            return "type"
+        answer = _answer_key(first)
+        for item in entries[1:]:
+            if _answer_key(item) != answer:
+                return "references" if q.type == "short" else "options"
+            if item.question.options != q.options and (
+                order_sensitive(item.question) or order_sensitive(q)
+            ):
+                return "options"
+        return None
+
+    def review_groups(self):
+        """Admin-only diagnostics, with the same rules as a global lookup."""
+        for group in self.stems.values():
+            if len(group) > 1:
+                items = [self.entries[i] for i in group]
+                reason = self._difference(items, 0)
+                if reason:
+                    yield reason, items
+
+    def _full_stem(self, bank, preferred_bank, key, kind, blanks):
+        """Resolve an entire visible stem before considering shorter overlaps."""
+        found = []
+        for idx in self.stems.get(key, ()):
+            item = self.entries[idx]
+            if bank and item.bank != bank:
+                continue
+            if kind not in ("stem", item.question.type):
+                continue
+            if blanks and blanks != item.question.blanks:
+                continue
+            found.append(item)
+        if not found:
+            return None
+        reason = self._difference(found, bank)
+        if reason and reason != "references":
+            raise AmbiguousStem(conflict=reason == "conflict")
+        # These are alternate reference texts for the same short-answer
+        # prompt. Pick a stable source, never change the underlying records.
+        chosen = min(found, key=lambda x: self._priority(x, preferred_bank))
+        q = chosen.question
+        # Without page options the answer is text only, even when all the
+        # matching banks agree but their distractors or option orders differ.
+        return Match(
+            q,
+            project(q, chosen.result),
+            1.0,
+            bool(q.options),
+            chosen.bank,
+            chosen.row_id,
+            bool(q.options),
+        )
+
+    def find(self, bank, query, *, verify_edits=False, preferred_bank=0):
         inferred = (
             isinstance(query, Question) and query.inferred and query.type == "single"
         )
-        if isinstance(query, Question):
+        if isinstance(query, Question) and query.type != "short":
             variants = [query]
             if inferred:
                 variants = [
@@ -365,6 +551,8 @@ class QuestionIndex:
                 for i in self.exact.get(fingerprint(page), ()):
                     x = self.entries[i]
                     if not bank or x.bank == bank:
+                        if (bank, x.row_id) in self.conflicts:
+                            raise AmbiguousStem(conflict=True)
                         found.append(
                             Match(
                                 page,
@@ -381,11 +569,23 @@ class QuestionIndex:
                 ):
                     raise AmbiguousStem()
                 return found[0]
-        needle = query_core(query.stem)
+        body = _query_body(query.stem)
+        needle = core(body)
+        kind = query.kind if isinstance(query, PartialQuery) else query.type
+        if not query.options and (
+            kind == "short" or len(_GENERIC.sub("", needle)) >= 2
+        ):
+            # Prefer an intact original if what looks like a heading is
+            # actually part of a stored question.
+            keys = dict.fromkeys((_stem_key(query.stem), _stem_key(body)))
+            for key in keys:
+                if key:
+                    hit = self._full_stem(bank, preferred_bank, key, kind, query.blanks)
+                    if hit:
+                        return hit
         values = tuple(map(_option_text, query.options))
         screen = option_key(query) if values else None
-        ranked, votes = self._rank(needle, values, bank)
-        kind = query.kind if isinstance(query, PartialQuery) else query.type
+        ranked, votes = self._rank(needle, values, bank, preferred_bank)
         candidates = []
         for idx in ranked:
             item = self.entries[idx]
@@ -442,14 +642,25 @@ class QuestionIndex:
             candidates.append((hit, check, votes[idx]))
         if not candidates:
             return None
+        if not values and re.match(_SHORT_START, needle):
+            # A visible instruction is evidence. For a literal short-answer
+            # crop, do not let a near match on the software name alone turn
+            # unrelated choice/fill-in questions into competing candidates.
+            literal = [c for c in candidates if needle in core(c[0].question.stem)]
+            if any(c[0].question.type == "short" for c in literal):
+                candidates = literal
         candidates.sort(key=lambda c: (c[0].score, c[2]), reverse=True)
         best, check, _ = candidates[0]
+        if (bank, best.row_id) in self.conflicts:
+            raise AmbiguousStem(conflict=True)
         if len(votes) > len(ranked) and votes[ranked[-1]] == candidates[0][2]:
             raise AmbiguousStem()
         near = [best]
         for other, _, _ in candidates[1:]:
             if best.score - other.score > 0.045:
                 break
+            if (bank, other.row_id) in self.conflicts:
+                raise AmbiguousStem(conflict=True)
             if (
                 other.question == best.question
                 and other.result["answers"] != best.result["answers"]

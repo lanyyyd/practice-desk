@@ -634,7 +634,7 @@ def test_legacy_prompt_upgrade_only_for_defaults(tmp_path, monkeypatch):
     monkeypatch.setattr(app, "HOME", tmp_path)
     monkeypatch.setenv("PRACTICE_ADMIN_PASSWORD", "correct-test-pw")
     monkeypatch.setattr(model, "check_url", lambda url: None)
-    defaults = [app.V014_EXTRACT, app.V030_EXTRACT]
+    defaults = [app.V014_EXTRACT, app.V030_EXTRACT, app.V031_EXTRACT]
     for prompt in [*defaults, "只按此自定义说明提取练习题目。"]:
         with TestClient(app.api) as c:
             c.headers.update(auth(c, "admin", "correct-test-pw"))
@@ -1728,3 +1728,228 @@ def test_one_slot_never_queues_a_speculative_request(client):
     finally:
         app.gate = slots
         app.active_visions.pop((token, ref))
+
+
+def test_forced_search_preference_permissions_and_persistence(tmp_path, monkeypatch):
+    monkeypatch.setattr(app, "HOME", tmp_path)
+    monkeypatch.setenv("PRACTICE_ADMIN_PASSWORD", "correct-test-pw")
+    monkeypatch.setattr(model, "check_url", lambda url: None)
+    prompt = Question(type="short", stem="简述工作区中特效素材的归档方法。")
+    other = Question(type="short", stem="简述编辑器中导出高清MP4文件的核心步骤。")
+    with TestClient(app.api) as c:
+        c.headers.update(auth(c, "admin", "correct-test-pw"))
+        assert c.post("/api/bank", json=dict(name="剪辑基础")).is_success
+        assert c.post("/api/bank", json=dict(name="设计")).is_success
+        app.save(2, prompt, dict(answers=["版本甲"]))
+        app.save(1, prompt, dict(answers=["版本乙"]))
+        app.save(2, other, dict(answers=["导出步骤"]))
+        req = dict(bank=1, question=dict(type="stem", stem=other.stem))
+        assert c.post("/api/resolve", json=req).status_code == 422
+        assert c.post(
+            "/api/users", json=dict(name="user", password="for-test", new=True)
+        ).is_success
+        user = auth(c, "user", "for-test")
+        toggle = "/api/all-banks"
+        assert c.post(toggle, headers=user, json=dict(enabled=True)).status_code == 403
+        assert not c.get("/api/admin").json()["all_banks"]
+        assert c.post(toggle, json=dict(enabled=True)).json() == {"all_banks": True}
+        for chosen, expected in [(1, 1), (2, 2), (3, 2), (0, 2)]:
+            for kind in ("stem", "short"):
+                request = dict(
+                    bank=chosen, question=dict(type=kind, stem="1. " + prompt.stem)
+                )
+                data = c.post("/api/resolve", json=request, headers=user).json()
+                assert data["matched_bank"]["id"] == expected
+                assert data["answers"] == ["版本乙" if expected == 1 else "版本甲"]
+        assert c.post("/api/resolve", json=req).json()["matched_bank"]["id"] == 2
+        assert c.post("/api/resolve", json=dict(req, bank=99)).status_code == 403
+        cfg = dict(app.DEFAULT, key="fake", model="demo", all_banks=False)
+        assert c.post("/api/config", json=cfg).is_success
+        assert c.get("/api/admin").json()["all_banks"]
+    with TestClient(app.api) as c:
+        c.headers.update(auth(c, "admin", "correct-test-pw"))
+        assert app.config["all_banks"] and app.config["key"] == "fake"
+        assert c.post(
+            "/api/bank", json=dict(id=2, name="剪辑基础", enabled=False)
+        ).is_success
+        assert c.post("/api/resolve", json=req).status_code == 422
+        assert c.post(
+            "/api/bank", json=dict(id=2, name="剪辑基础", enabled=True)
+        ).is_success
+        assert c.post(toggle, json=dict(enabled=False)).is_success
+        assert c.post("/api/resolve", json=req).status_code == 422
+        assert app.lookup(0, other).bank == 2
+        assert app.one("select count(*) from questions")[0] == 8
+
+
+def test_custom_vision_short_references_keep_independent_progressive_review(
+    client, monkeypatch
+):
+    q = Question(type="short", stem="简述剪辑软件导出高清MP4样片的核心参数。")
+    client.post("/api/bank", json=dict(name="视频"))
+    app.save(1, q, dict(answers=["第一个资料库的参考文本"]))
+    app.save(2, q, dict(answers=["第二个资料库的不同写法"]))
+    app.config.update(
+        all_banks=True, key="fake", model="demo", vision=True, solve="自定义解题要求"
+    )
+    calls = []
+
+    async def provider(cfg, prompt, content):
+        calls.append(prompt)
+        if isinstance(content, list):
+            assert prompt == app.EXTRACT
+            return dict(type="short", stem="尾帧合成。 4. " + q.stem, complete=True)
+        assert prompt == app.config["solve"]
+        assert json.loads(content) == q.model_dump()
+        return dict(answers=["独立作答"])
+
+    monkeypatch.setattr(model, "invoke", provider)
+    response = client.post(
+        "/api/resolve",
+        json=dict(bank=2, capture=True, progressive=True, image=tiny_image()),
+    )
+    first, final = map(json.loads, response.text.splitlines())
+    assert first["review_pending"] and first["answers"] == ["第二个资料库的不同写法"]
+    assert final["answers"] == first["answers"] and final["ai_answers"] == ["独立作答"]
+    assert not final["answers_match"] and final["matched_bank"]["id"] == 2
+    assert len(calls) == 2 and app.one("select count(*) from questions")[0] == 7
+
+
+def test_complete_short_ambiguity_can_solve_without_learning_or_guessing_fragments(
+    client, monkeypatch
+):
+    stem = "简述片段管理器中创建文件夹的步骤。"
+    for prefix in ["新版", "旧版"]:
+        app.save(1, Question(type="short", stem=prefix + stem), dict(answers=[prefix]))
+    app.config.update(key="fake", model="demo")
+    calls = []
+
+    async def solve(cfg, q):
+        calls.append(q.stem)
+        return dict(answers=["独立回答"])
+
+    monkeypatch.setattr(model, "solve", solve)
+    body = dict(type="short", stem=stem)
+    data = client.post("/api/resolve", json=dict(bank=1, question=body)).json()
+    assert data["source"] == "AI" and "matched_bank" not in data
+    for frag in [
+        dict(type="stem", stem=stem),
+        dict(body, complete=False),
+        dict(body, stem=stem[:-1]),
+    ]:
+        r = client.post("/api/resolve", json=dict(bank=1, capture=True, question=frag))
+        assert r.status_code == 422
+    assert calls == [stem] and app.one("select count(*) from questions")[0] == 7
+
+
+@pytest.mark.parametrize(
+    "mode", ["agree", "unrelated", "complete", "not_exact", "disabled"]
+)
+def test_exact_local_short_hint_can_support_only_a_consistent_incomplete_vision(
+    client, monkeypatch, mode
+):
+    q = Question(type="short", stem="简述Studio编辑器导出视频的操作步骤。")
+    other = Question(type="short", stem="简述Studio编辑器创建序列的操作方法。")
+    assert client.post("/api/bank", json=dict(name="剪辑")).is_success
+    for subject in [q, other]:
+        app.save(2, subject, dict(answers=[subject.stem[11:]]))
+    app.config.update(key="fake", model="mock", vision=True, all_banks=True)
+    calls = []
+
+    async def exercise():
+        began, done = asyncio.Event(), asyncio.Event()
+
+        async def provider(cfg, prompt, content):
+            if isinstance(content, list):
+                began.set()
+                await done.wait()
+                if mode == "complete":
+                    return {**other.model_dump(), "answers": ["另一题的模型答案"]}
+                visible = "别的程序片段" if mode == "unrelated" else "简述Studio编辑器"
+                return dict(type="stem", stem=visible, complete=False)
+            calls.append(json.loads(content)["stem"])
+            return dict(answers=["提前复核的答案"])
+
+        monkeypatch.setattr(model, "invoke", provider)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app.api),
+            base_url="http://test",
+            headers=client.headers,
+        ) as c:
+            ref = "b" * 32
+            payload = dict(bank=1, capture=True, vision_id=ref, image=tiny_image())
+            task = asyncio.create_task(c.post("/api/resolve", json=payload))
+            try:
+                await asyncio.wait_for(began.wait(), 3)
+                # A toggle during processing must not change this image's scope.
+                assert (
+                    await c.post("/api/all-banks", json=dict(enabled=False))
+                ).is_success
+                stem = (
+                    "导出视频的操作步骤"
+                    if mode == "not_exact"
+                    else "渲染。4. " + q.stem
+                )
+                hint = dict(vision_id=ref, question=dict(type="partial", stem=stem))
+                assert (await c.post("/api/vision-hint", json=hint)).json() == {}
+                if mode == "disabled":
+                    assert (
+                        await c.post(
+                            "/api/bank", json=dict(id=2, name="剪辑", enabled=False)
+                        )
+                    ).is_success
+            finally:
+                done.set()
+            response = await task
+            if mode in ("agree", "complete"):
+                data = response.json()
+                assert data["source"] == "题库" and data["matched_bank"]["id"] == 2
+                assert (
+                    data["question"]["stem"] == (q if mode == "agree" else other).stem
+                )
+                assert data["ai_answers"] == [
+                    "提前复核的答案" if mode == "agree" else "另一题的模型答案"
+                ]
+            elif mode == "disabled":
+                assert response.status_code in (403, 422)
+            else:
+                assert response.status_code == 422
+            assert not app.active_visions
+
+    asyncio.run(exercise())
+    assert calls == [q.stem]
+
+
+def test_bank_review_is_admin_only_and_read_only_on_enabled_banks(client):
+    assert client.post("/api/bank", json=dict(name="视频编辑")).is_success
+    assert client.post(
+        "/api/users", json=dict(name="student", password="test-user", new=True)
+    ).is_success
+    member = auth(client, "student", "test-user")
+    path = "/api/admin/bank-review"
+    assert client.get(path, headers=member).status_code == 403
+    assert client.get(path).json() == dict(total=5, groups=[])
+    q = Question(type="short", stem="简述管理片段的主要步骤。")
+    app.save(1, q, dict(answers=["方法一"]))
+    app.save(2, q, dict(answers=["方法二"]))
+    first = Question(**PANEL)
+    second = first.model_copy(update={"stem": "3. " + first.stem})
+    app.save(1, first, dict(answers=["常规"]))
+    app.save(2, second, dict(answers=["性能"]))
+    before = app.rows("select * from questions order by id")
+    index = app.load_index()
+    data = client.get(path).json()
+    assert data["total"] == 9
+    groups = {g["reason"]: g for g in data["groups"]}
+    assert set(groups) == {"references", "conflict"}
+    assert [e["answers"] for e in groups["references"]["entries"]] == [
+        ["方法一"],
+        ["方法二"],
+    ]
+    assert all(e["conflict"] for e in groups["conflict"]["entries"])
+    assert app.load_index() is index
+    assert app.rows("select * from questions order by id") == before
+    assert client.post(
+        "/api/bank", json=dict(id=2, name="视频编辑", enabled=False)
+    ).is_success
+    assert client.get(path).json() == dict(total=7, groups=[])
